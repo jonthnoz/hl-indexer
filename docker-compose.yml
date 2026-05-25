@@ -1,0 +1,59 @@
+# Three services: mongo, worker (indexer), api.
+# `docker compose up` works zero-config; override env via .env.
+
+services:
+  mongo:
+    image: mongo:7
+    restart: unless-stopped
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  indexer:
+    build:
+      context: .
+      args:
+        GIT_SHA: ${GIT_SHA:-dev}
+        BUILD_TS: ${BUILD_TS:-dev}
+    command: ["node", "dist/bin/worker.js"]
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      MONGO_URI: mongodb://mongo:27017/hl-indexer
+    depends_on:
+      mongo:
+        condition: service_healthy
+    # WORKER_METRICS_PORT (default 3001) is exposed on the Compose network only;
+    # not host-published. Prometheus scrapes it from inside the network.
+    expose:
+      - "3001"
+
+  api:
+    build:
+      context: .
+      args:
+        GIT_SHA: ${GIT_SHA:-dev}
+        BUILD_TS: ${BUILD_TS:-dev}
+    command: ["node", "dist/bin/api.js"]
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      MONGO_URI: mongodb://mongo:27017/hl-indexer
+    ports:
+      - "${API_PORT:-3000}:3000"
+    depends_on:
+      mongo:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:3000/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+volumes:
+  mongo-data:
