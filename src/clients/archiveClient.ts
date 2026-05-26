@@ -75,6 +75,21 @@ export class ArchiveClient {
   }
 
   /**
+   * On-chain `decimals()` via eth_call. Diagnostic only — the hot path uses
+   * the protocol-defined scale, not this. Selector `0x313ce567`; the 32-byte
+   * return is parsed as a uint. Throws (classified) on revert / non-conforming
+   * contract, which the caller treats as "decimals unknown".
+   */
+  async getErc20Decimals(contract: string): Promise<number> {
+    await this.bucket.acquire(1);
+    const hex = await this.rawCall<string>("eth_call", [{ to: contract, data: "0x313ce567" }, "latest"]);
+    if (typeof hex !== "string" || hex === "0x") {
+      throw new Error(`decimals() returned empty for ${contract}`);
+    }
+    return Number(BigInt(hex));
+  }
+
+  /**
    * Batch-fetch a contiguous range. viem coalesces the concurrent requests
    * into one HTTP round-trip (a latency win — fewer round-trips), but the
    * rate budget still charges one token per subrequest.

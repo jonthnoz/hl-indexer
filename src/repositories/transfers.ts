@@ -222,6 +222,20 @@ export async function promoteToPending(
   return res.modifiedCount === 1;
 }
 
+/**
+ * Reclassify an `unknown_system_address` row to `unknown_selector` once its
+ * system address resolves but the row carries no decoded transfer (the input
+ * selector isn't `transfer()`). Terminal — no auto-retry. No-op if the row
+ * already moved on.
+ */
+export async function reclassifyToUnknownSelector(id: Types.ObjectId): Promise<boolean> {
+  const res = await TransferModel.updateOne(
+    { _id: id, status: Status.Unclassified, unclassifiedReason: Reason.UnknownSystemAddress },
+    { $set: { unclassifiedReason: Reason.UnknownSelector } },
+  );
+  return res.modifiedCount === 1;
+}
+
 /** Finalise a successful match. May throw E11000 on the partial-unique hlTxHash index. */
 export async function updateStatusMatched(
   id: Types.ObjectId,
