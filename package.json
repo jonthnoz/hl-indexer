@@ -1,0 +1,48 @@
+{
+  "name": "hl-indexer",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Indexer for HyperCore→HyperEVM sendAsset (spot→spot) transfers",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "start:worker": "node dist/worker.js",
+    "start:api": "node dist/api.js",
+    "dev:worker": "tsx watch src/worker.ts",
+    "dev:api": "tsx watch src/api.ts"
+  },
+  "dependencies": {
+    "@typegoose/typegoose": "13.3.0",
+    "express": "5.2.1",
+    "mongoose": "9.6.2",
+    "reflect-metadata": "0.2.2",
+    "viem": "2.50.4",
+    "winston": "3.19.0",
+    "zod": "4.4.3"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/express": "5.0.6",
+    "@types/node": "25.9.1",
+    "@types/supertest": "7.2.0",
+    "@vitest/coverage-v8": "4.1.7",
+    "eslint": "10.4.0",
+    "mongodb-memory-server": "11.1.0",
+    "prettier": "3.8.3",
+    "supertest": "7.2.2",
+    "tsx": "4.22.3",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.59.4",
+    "vitest": "4.1.7"
+  }
+}
