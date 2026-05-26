@@ -1,0 +1,59 @@
+# Local stack: MongoDB + the indexer worker + the REST API.
+# Env vars interpolate from a local .env if present, else fall back to the
+# defaults below (only MONGODB_URI is strictly required by the app, and it is
+# set here to point at the mongo service).
+services:
+  mongo:
+    image: mongo:7@sha256:4b5bf3c2bb7516164f6dcb44acce4fdcb428abfe5771a1128304a0f34ab9ff7c
+    restart: unless-stopped
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ['CMD', 'mongosh', '--quiet', '--eval', "db.runCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  worker:
+    build: .
+    image: hl-indexer
+    restart: unless-stopped
+    command: node dist/worker.js
+    depends_on:
+      mongo:
+        condition: service_healthy
+    environment:
+      MONGODB_URI: mongodb://mongo:27017/hl_indexer
+      HL_INFO_URL: ${HL_INFO_URL:-https://api.hyperliquid.xyz/info}
+      HYPEREVM_RPC_URL: ${HYPEREVM_RPC_URL:-https://rpc.hyperliquid.xyz/evm}
+      HYPEREVM_FALLBACK_RPC_URL: ${HYPEREVM_FALLBACK_RPC_URL:-}
+      HYPEREVM_CHAIN_ID: ${HYPEREVM_CHAIN_ID:-999}
+      WALLETS: ${WALLETS:-}
+      FROM_TIME_DEFAULT: ${FROM_TIME_DEFAULT:-}
+      FROM_TIME_OVERRIDES: ${FROM_TIME_OVERRIDES:-}
+      INGEST_POLL_MS: ${INGEST_POLL_MS:-15000}
+      RESOLVE_POLL_MS: ${RESOLVE_POLL_MS:-10000}
+      RESOLVE_MAX_ATTEMPTS: ${RESOLVE_MAX_ATTEMPTS:-10}
+      HTTP_TIMEOUT_MS: ${HTTP_TIMEOUT_MS:-15000}
+      HTTP_MAX_RETRIES: ${HTTP_MAX_RETRIES:-5}
+      HTTP_BACKOFF_BASE_MS: ${HTTP_BACKOFF_BASE_MS:-250}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+
+  api:
+    build: .
+    image: hl-indexer
+    restart: unless-stopped
+    command: node dist/api.js
+    ports:
+      - '${PORT:-3000}:3000'
+    depends_on:
+      mongo:
+        condition: service_healthy
+    environment:
+      MONGODB_URI: mongodb://mongo:27017/hl_indexer
+      WALLETS: ${WALLETS:-}
+      PORT: 3000
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+
+volumes:
+  mongo-data:
