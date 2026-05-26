@@ -1,0 +1,130 @@
+// Backward-only HL enrichment match. Pure: the caller supplies the fetched
+// peers and candidates; we pair them by chronological position so the
+// result is independent of processing order.
+
+import { toWei } from "./decimals.js";
+import type { HlLedgerRecord } from "./types.js";
+
+export interface MatchEvent {
+  readonly evmBlockNumber: number;
+  readonly evmTransactionIndex: number;
+  readonly receiverWallet: string;
+  readonly tokenSystemAddress: string;
+  readonly tokenName: string;
+  readonly amountWei: bigint;
+}
+
+/**
+ * Peers are other Transfer rows with the same `(receiverWallet,
+ * tokenSystemAddress, amountWei)` inside the 2-min HL lookback window,
+ * already sorted by `(evmBlockNumber, evmTransactionIndex)` ASC. The
+ * caller's query includes both `pending_hl` and `enrich_failed` rows —
+ * `enrich_failed` peers occupy real chronological slots even though
+ * their enrichment gave up, so excluding them would let a later peer
+ * collapse forward and claim the wrong HL record.
+ */
+export interface PeerRow {
+  readonly evmBlockNumber: number;
+  readonly evmTransactionIndex: number;
+}
+
+export type MatchOutcome =
+  | {
+      readonly kind: "matched";
+      readonly hlRecord: HlLedgerRecord;
+      readonly senderWallet: string;
+    }
+  | {
+      readonly kind: "partial_hl";
+      /**
+       * Fewer eligible candidates than pending peers. The Core record always
+       * exists by the time the EVM block lands, so this is never chain lag —
+       * it's a transient HL-info read (truncated/blipped response) or a logic
+       * gap (window boundary, spurious classification). Defer and retry.
+       */
+      readonly reason: "candidate_shortfall";
+    }
+  | {
+      readonly kind: "unexpected_peer_state";
+      readonly reason: string;
+    };
+
+const ACCEPTED_DELTA_TYPES: ReadonlySet<string> = new Set(["send", "spotTransfer"]);
+
+function isCandidateEligible(
+  candidate: HlLedgerRecord,
+  event: MatchEvent,
+  evmDecimals: number,
+  claimedHashes: ReadonlySet<string>,
+): boolean {
+  if (!ACCEPTED_DELTA_TYPES.has(candidate.delta.type)) return false;
+  if (candidate.delta.destination.toLowerCase() !== event.tokenSystemAddress) return false;
+  if (candidate.delta.token !== event.tokenName) return false;
+  if (claimedHashes.has(candidate.hash)) return false;
+  // bigint equality at protocol scale — the load-bearing comparison.
+  return toWei(candidate.delta.amount, evmDecimals) === event.amountWei;
+}
+
+/**
+ * Run the backward-only HL match for a single event against fetched peers + candidates.
+ *
+ * Caller wires this up to:
+ *   - the HL info ledger lookup (provides `candidates`)
+ *   - the Mongo peer query (provides `peers`, pre-sorted)
+ *   - the `claimedHashes` query against matched rows
+ *   - the in-memory token map (provides `evmDecimals`)
+ *
+ * On `matched`, the caller upserts the row with `hlTxHash`, `hlTimestamp`,
+ * `senderWallet`, and `status=matched`. On `partial_hl`, the caller leaves
+ * `status=pending_hl` and increments enrichAttempts per the retry policy.
+ * On `unexpected_peer_state`, the caller logs loudly and treats it as a
+ * failed attempt — these are defensive guards, not normal control flow.
+ */
+export function findMatch(input: {
+  readonly event: MatchEvent;
+  readonly peers: ReadonlyArray<PeerRow>;
+  readonly candidates: ReadonlyArray<HlLedgerRecord>;
+  readonly claimedHashes: ReadonlySet<string>;
+  readonly evmDecimals: number;
+}): MatchOutcome {
+  const { event, peers, candidates, claimedHashes, evmDecimals } = input;
+
+  const eligible = candidates
+    .filter((c) => isCandidateEligible(c, event, evmDecimals, claimedHashes))
+    .slice()
+    .sort((a, b) => a.time - b.time);
+
+  // More pending peers than eligible candidates — defer and retry.
+  if (peers.length > eligible.length) {
+    return { kind: "partial_hl", reason: "candidate_shortfall" };
+  }
+
+  const thisKey = `${event.evmBlockNumber}:${event.evmTransactionIndex}`;
+  const myPos = peers.findIndex(
+    (p) => `${p.evmBlockNumber}:${p.evmTransactionIndex}` === thisKey,
+  );
+
+  if (myPos < 0) {
+    return {
+      kind: "unexpected_peer_state",
+      reason: `event ${thisKey} not present in peer set`,
+    };
+  }
+  if (myPos >= eligible.length) {
+    return {
+      kind: "unexpected_peer_state",
+      reason: `myPos=${myPos} out of bounds for eligible.length=${eligible.length}`,
+    };
+  }
+
+  const hlRecord = eligible[myPos];
+  if (!hlRecord) {
+    return {
+      kind: "unexpected_peer_state",
+      reason: `eligible[${myPos}] undefined after bounds check`,
+    };
+  }
+
+  const senderWallet = hlRecord.delta.user.toLowerCase();
+  return { kind: "matched", hlRecord, senderWallet };
+}
