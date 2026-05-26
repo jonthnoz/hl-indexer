@@ -1,0 +1,48 @@
+// Internal tuning constants. Adjustable in code, not at runtime — none of
+// these is worth a runtime knob for this workload. Promoting any to env is
+// a one-line change if a deployment needs it.
+
+// Primary loop
+export const POLL_INTERVAL_MS = 2_000;
+
+// Backfill (catch-up over a large range uses batched block fetches)
+export const BACKFILL_BATCH_THRESHOLD_BLOCKS = 100;
+export const BACKFILL_BATCH_SIZE = 25;
+
+// Enrichment
+export const ENRICHMENT_TICK_MS = 1_000;
+export const ENRICHMENT_DELAY_MS = 60_000;
+export const HL_LOOKBACK_MS = 120_000;
+export const MAX_ENRICH_ATTEMPTS = 5;
+
+// Canary
+export const CANARY_INTERVAL_MS = 60_000;
+export const CANARY_SAFETY_BLOCKS = 2;
+export const CANARY_DRIFT_ERROR_AFTER = 3;
+export const CANARY_PAUSE_ON_DRIFT = false;
+
+// Token map
+export const TOKEN_REFRESH_MS = 3_600_000;
+
+// Rate limiting / RPC budget (archive). The bucket charges per JSON-RPC subrequest.
+export const ARCHIVE_RPS_CEILING = 25;
+
+// Per-call-type timeouts
+export const ARCHIVE_RPC_TIMEOUT_MS = 10_000;
+export const OFFICIAL_RPC_TIMEOUT_MS = 5_000;
+export const HL_INFO_TIMEOUT_MS = 15_000;
+
+// HL info 429 carve-out: default wait when Retry-After is absent, capped.
+export const HL_INFO_RATE_LIMIT_DEFAULT_MS = 30_000;
+export const RATE_LIMIT_MAX_WAIT_MS = 300_000;
+
+// Backoff (transient errors / rate-limit without Retry-After)
+export const BACKOFF_BASE_MS = 1_000;
+export const BACKOFF_MAX_MS = 300_000;
+
+// Shutdown
+export const SHUTDOWN_DRAIN_MS = 10_000;
+export const SHUTDOWN_DEADLINE_MS = 15_000;
+
+// HyperEVM chain id (used for the official-convention hash recompute).
+export const CHAIN_ID = 999;
