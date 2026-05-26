@@ -1,0 +1,200 @@
+import { Types } from "mongoose";
+import { describe, expect, it, vi } from "vitest";
+
+import type { TokenLookup } from "../../src/domain/classifier.js";
+import { deriveSystemAddress } from "../../src/domain/systemAddress.js";
+import { RateLimitedError, TransientRpcError, type HlLedgerRecord, type TokenMeta } from "../../src/domain/types.js";
+import { EnrichmentQueue } from "../../src/services/enrichmentQueue.js";
+import { EnrichmentState } from "../../src/services/enrichmentState.js";
+import { processEvent, type EnrichmentDeps } from "../../src/services/enrichmentLoop.js";
+import type { EnrichmentTarget } from "../../src/repositories/transfers.js";
+
+const SYS = deriveSystemAddress(1);
+const WALLET = "0xd03df9c0a0b13e3c92e3aa3a8c7c5e5d1e1f0a01";
+const TS = new Date("2026-05-22T10:00:00Z");
+
+const tokenMeta: TokenMeta = { index: 1, name: "PURR", systemAddress: SYS, evmContract: "0xc", evmDecimals: 6 };
+const tokens: TokenLookup = { get: (a) => (a.toLowerCase() === SYS ? tokenMeta : undefined), has: (a) => a.toLowerCase() === SYS };
+
+function target(over: Partial<EnrichmentTarget> = {}): EnrichmentTarget {
+  return {
+    _id: new Types.ObjectId(),
+    status: "pending_hl",
+    enrichAttempts: 0,
+    evmBlockNumber: 1000,
+    evmTransactionIndex: 0,
+    evmTimestamp: TS,
+    evmTxHash: "0xtx",
+    receiverWallet: WALLET,
+    tokenSystemAddress: SYS,
+    tokenName: "PURR",
+    amountWei: "1000000", // 1.0 at 6 decimals
+    ...over,
+  };
+}
+
+function candidate(over: Partial<HlLedgerRecord["delta"]> = {}, hash = "0xhl1"): HlLedgerRecord {
+  return { hash, time: TS.getTime(), delta: { type: "send", user: WALLET, destination: SYS, token: "PURR", amount: "1.0", ...over } };
+}
+
+function makeDeps(over: Partial<EnrichmentDeps> = {}): EnrichmentDeps & {
+  updateStatusMatched: ReturnType<typeof vi.fn>;
+  incEnrichAttempts: ReturnType<typeof vi.fn>;
+  setEnrichFailed: ReturnType<typeof vi.fn>;
+  bumpEnrichment: ReturnType<typeof vi.fn>;
+} {
+  const queue = over.queue ?? new EnrichmentQueue();
+  return {
+    queue,
+    state: over.state ?? new EnrichmentState(),
+    tokens,
+    hlInfo: over.hlInfo ?? { userNonFundingLedgerUpdates: async () => [candidate()] },
+    getEnrichmentTarget: over.getEnrichmentTarget ?? (async () => target()),
+    findCollisionPeers: over.findCollisionPeers ?? (async () => [{ evmBlockNumber: 1000, evmTransactionIndex: 0 } as never]),
+    findClaimedHashes: over.findClaimedHashes ?? (async () => new Set()),
+    updateStatusMatched: vi.fn(async () => {}),
+    incEnrichAttempts: vi.fn(async () => {}),
+    setEnrichFailed: vi.fn(async () => {}),
+    bumpEnrichment: vi.fn(async () => {}),
+    log: { info: () => {}, warn: () => {}, error: () => {} },
+    now: over.now ?? (() => 1_700_000_000_000),
+    ...over,
+  } as never;
+}
+
+describe("processEvent", () => {
+  it("matches and finalises, always bumping the heartbeat", async () => {
+    const id = new Types.ObjectId();
+    const row = target({ _id: id });
+    const deps = makeDeps({ getEnrichmentTarget: async () => row });
+    await processEvent(deps, id);
+    expect(deps.updateStatusMatched).toHaveBeenCalledTimes(1);
+    expect(deps.updateStatusMatched.mock.calls[0]![1]).toMatchObject({ hlTxHash: "0xhl1", senderWallet: WALLET });
+    expect(deps.bumpEnrichment).toHaveBeenCalled();
+  });
+
+  it("consumes a retry slot on no-match (partial)", async () => {
+    const id = new Types.ObjectId();
+    const deps = makeDeps({
+      getEnrichmentTarget: async () => target({ _id: id, enrichAttempts: 0 }),
+      // 2 peers, 1 candidate → partial_hl
+      findCollisionPeers: async () => [
+        { evmBlockNumber: 999, evmTransactionIndex: 0 } as never,
+        { evmBlockNumber: 1000, evmTransactionIndex: 0 } as never,
+      ],
+    });
+    await processEvent(deps, id);
+    expect(deps.incEnrichAttempts).toHaveBeenCalledTimes(1);
+    expect(deps.setEnrichFailed).not.toHaveBeenCalled();
+  });
+
+  it("transitions to enrich_failed on the final attempt", async () => {
+    const id = new Types.ObjectId();
+    const deps = makeDeps({
+      getEnrichmentTarget: async () => target({ _id: id, enrichAttempts: 4 }), // 4+1 = 5 = MAX
+      findCollisionPeers: async () => [
+        { evmBlockNumber: 999, evmTransactionIndex: 0 } as never,
+        { evmBlockNumber: 1000, evmTransactionIndex: 0 } as never,
+      ],
+    });
+    await processEvent(deps, id);
+    expect(deps.setEnrichFailed).toHaveBeenCalledTimes(1);
+    expect(deps.incEnrichAttempts).not.toHaveBeenCalled();
+  });
+
+  it("429 carve-out: pauses via hlInfoNotBeforeAt, consumes no slot", async () => {
+    const id = new Types.ObjectId();
+    const state = new EnrichmentState();
+    const retryAt = new Date(1_700_000_045_000);
+    const deps = makeDeps({
+      state,
+      getEnrichmentTarget: async () => target({ _id: id }),
+      hlInfo: {
+        userNonFundingLedgerUpdates: async () => {
+          throw new RateLimitedError("429", retryAt);
+        },
+      },
+    });
+    await processEvent(deps, id);
+    expect(state.hlInfoNotBeforeAt).toBe(retryAt.getTime());
+    expect(deps.incEnrichAttempts).not.toHaveBeenCalled();
+    expect(deps.setEnrichFailed).not.toHaveBeenCalled();
+    expect(deps.updateStatusMatched).not.toHaveBeenCalled();
+  });
+
+  it("429 without Retry-After: pauses for the default window", async () => {
+    const id = new Types.ObjectId();
+    const state = new EnrichmentState();
+    const now = 1_700_000_000_000;
+    const deps = makeDeps({
+      state,
+      now: () => now,
+      getEnrichmentTarget: async () => target({ _id: id }),
+      hlInfo: {
+        userNonFundingLedgerUpdates: async () => {
+          throw new RateLimitedError("429", null);
+        },
+      },
+    });
+    await processEvent(deps, id);
+    expect(state.hlInfoNotBeforeAt).toBe(now + 30_000);
+  });
+
+  it("consumes a slot on a transient HL error", async () => {
+    const id = new Types.ObjectId();
+    const deps = makeDeps({
+      getEnrichmentTarget: async () => target({ _id: id }),
+      hlInfo: {
+        userNonFundingLedgerUpdates: async () => {
+          throw new TransientRpcError("timeout");
+        },
+      },
+    });
+    await processEvent(deps, id);
+    expect(deps.incEnrichAttempts).toHaveBeenCalledTimes(1);
+  });
+
+  it("defers (no slot) on an hlTxHash claim conflict", async () => {
+    const id = new Types.ObjectId();
+    const deps = makeDeps({
+      getEnrichmentTarget: async () => target({ _id: id }),
+      updateStatusMatched: vi.fn(async () => {
+        throw Object.assign(new Error("E11000"), { code: 11000, keyPattern: { hlTxHash: 1 } });
+      }),
+    });
+    await processEvent(deps, id);
+    expect(deps.incEnrichAttempts).not.toHaveBeenCalled();
+    expect(deps.setEnrichFailed).not.toHaveBeenCalled();
+  });
+
+  it("marks enrich_failed immediately on a pending_hl row missing decoded fields", async () => {
+    const id = new Types.ObjectId();
+    const { receiverWallet: _omit, ...malformed } = target({ _id: id }); // omit a required decoded field
+    const deps = makeDeps({ getEnrichmentTarget: async () => malformed as EnrichmentTarget });
+    await processEvent(deps, id);
+    expect(deps.setEnrichFailed).toHaveBeenCalledTimes(1);
+    expect(deps.setEnrichFailed.mock.calls[0]![1]).toContain("invariant");
+    expect(deps.incEnrichAttempts).not.toHaveBeenCalled();
+    expect(deps.updateStatusMatched).not.toHaveBeenCalled();
+    expect(deps.bumpEnrichment).toHaveBeenCalled();
+  });
+
+  it("skips a row that is no longer pending_hl", async () => {
+    const id = new Types.ObjectId();
+    const deps = makeDeps({ getEnrichmentTarget: async () => target({ _id: id, status: "matched" }) });
+    await processEvent(deps, id);
+    expect(deps.updateStatusMatched).not.toHaveBeenCalled();
+    expect(deps.incEnrichAttempts).not.toHaveBeenCalled();
+    expect(deps.bumpEnrichment).toHaveBeenCalled(); // heartbeat still bumped
+  });
+
+  it("releases the id from the queue after processing", async () => {
+    const id = new Types.ObjectId();
+    const queue = new EnrichmentQueue();
+    queue.enqueue(id);
+    queue.dequeue(); // in flight
+    const deps = makeDeps({ queue, getEnrichmentTarget: async () => target({ _id: id }) });
+    await processEvent(deps, id);
+    expect(queue.enqueue(id)).toBe(true); // released → re-enqueue allowed
+  });
+});

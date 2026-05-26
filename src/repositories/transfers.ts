@@ -265,12 +265,57 @@ export async function incEnrichAttempts(id: Types.ObjectId, lastEnrichError: str
   );
 }
 
-/** Terminal transition after the retry budget is exhausted. */
+/** Terminal transition after the retry budget is exhausted. Counts this final attempt. */
 export async function setEnrichFailed(id: Types.ObjectId, lastEnrichError: string): Promise<void> {
   await TransferModel.updateOne(
     { _id: id },
-    { $set: { status: Status.EnrichFailed, lastEnrichError } },
+    { $inc: { enrichAttempts: 1 }, $set: { status: Status.EnrichFailed, lastEnrichError } },
   );
+}
+
+/** `pending_hl` rows whose retry-delay window has elapsed, in (block, txIndex) order. */
+export async function findSweepablePending(olderThan: Date): Promise<Types.ObjectId[]> {
+  const rows = await TransferModel.find(
+    { status: Status.PendingHl, updatedAt: { $lt: olderThan } },
+    { _id: 1 },
+  )
+    .sort({ evmBlockNumber: 1, evmTransactionIndex: 1 })
+    .lean()
+    .exec();
+  return rows.map((r) => r._id);
+}
+
+export interface EnrichmentTarget {
+  _id: Types.ObjectId;
+  status: TransferStatus;
+  enrichAttempts: number;
+  evmBlockNumber: number;
+  evmTransactionIndex: number;
+  evmTimestamp: Date;
+  evmTxHash: string;
+  receiverWallet?: string;
+  tokenSystemAddress: string;
+  tokenName?: string;
+  amountWei?: string;
+}
+
+/** Load the fields the enricher needs for one event. */
+export async function getEnrichmentTarget(id: Types.ObjectId): Promise<EnrichmentTarget | null> {
+  const r = await TransferModel.findById(id).lean().exec();
+  if (r === null) return null;
+  return {
+    _id: r._id,
+    status: r.status,
+    enrichAttempts: r.enrichAttempts,
+    evmBlockNumber: r.evmBlockNumber,
+    evmTransactionIndex: r.evmTransactionIndex,
+    evmTimestamp: r.evmTimestamp,
+    evmTxHash: r.evmTxHash,
+    tokenSystemAddress: r.tokenSystemAddress,
+    ...(r.receiverWallet !== undefined && { receiverWallet: r.receiverWallet }),
+    ...(r.tokenName !== undefined && { tokenName: r.tokenName }),
+    ...(r.amountWei !== undefined && { amountWei: r.amountWei }),
+  };
 }
 
 export async function countByStatus(status: TransferStatus): Promise<number> {
