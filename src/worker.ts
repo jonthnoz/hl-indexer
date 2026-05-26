@@ -3,8 +3,9 @@ import { loadConfig, loadDotEnv } from './config/env.js';
 import { createLogger, type Logger } from './logger.js';
 import { connectMongo, disconnectMongo } from './persistence/mongo.js';
 import { TransferModel } from './persistence/models/transfer.model.js';
-import { createHyperliquidClient } from './clients/hyperliquidClient.js';
+import { createHyperliquidClient, INFO_WEIGHT } from './clients/hyperliquidClient.js';
 import { createEvmRpc } from './clients/evmRpc.js';
+import { createRateLimiter } from './clients/rateLimiter.js';
 import { createTokenRegistry } from './registry/tokenRegistry.js';
 import { createEvmResolver } from './resolver/evmResolver.js';
 import { runIngestionCycle, type IngestionResult } from './pipeline/ingestion.js';
@@ -124,12 +125,33 @@ async function main(): Promise<void> {
     baseMs: config.httpBackoffBaseMs,
     timeoutMs: config.httpTimeoutMs,
   };
-  const hlClient = createHyperliquidClient({ infoUrl: config.hlInfoUrl, retry: httpRetry });
+  // One limiter per endpoint (separate hosts = separate budgets). HL capacity is set to
+  // the per-call weight so the first call doesn't wait; the fallback RPC is unthrottled
+  // by default (permitsPerMin 0).
+  const evmLimiter = createRateLimiter({ permitsPerMin: config.hyperevmRpcMaxRpm });
+  const evmFallbackLimiter = createRateLimiter({ permitsPerMin: config.hyperevmFallbackRpcMaxRpm });
+  const hlLimiter = createRateLimiter({
+    permitsPerMin: config.hlInfoMaxWeightPerMin,
+    capacity: INFO_WEIGHT,
+  });
+  const hlClient = createHyperliquidClient({
+    infoUrl: config.hlInfoUrl,
+    retry: httpRetry,
+    rateLimiter: hlLimiter,
+  });
   const registry = createTokenRegistry(hlClient);
   const resolver = await createEvmResolver({
-    primaryRpc: createEvmRpc({ url: config.hyperevmRpcUrl, retry: httpRetry }),
+    primaryRpc: createEvmRpc({
+      url: config.hyperevmRpcUrl,
+      retry: httpRetry,
+      rateLimiter: evmLimiter,
+    }),
     fallbackRpc: config.hyperevmFallbackRpcUrl
-      ? createEvmRpc({ url: config.hyperevmFallbackRpcUrl, retry: httpRetry })
+      ? createEvmRpc({
+          url: config.hyperevmFallbackRpcUrl,
+          retry: httpRetry,
+          rateLimiter: evmFallbackLimiter,
+        })
       : undefined,
     chainId: config.hyperevmChainId,
     logger,
@@ -161,6 +183,7 @@ async function main(): Promise<void> {
         const r = await runResolutionCycle({
           resolver,
           maxAttempts: config.resolveMaxAttempts,
+          limit: config.resolveBatchSize,
           logger,
         });
         // Skip the all-zero cycles of an idle tail; surface real progress / retirements.

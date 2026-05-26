@@ -1,5 +1,6 @@
 import { hexToBigInt, hexToNumber } from 'viem';
-import { HttpResponseError, withRetry, type RetryOptions } from './httpRetry.js';
+import { HttpResponseError, parseRetryAfter, withRetry, type RetryOptions } from './httpRetry.js';
+import type { RateLimiter } from './rateLimiter.js';
 
 /** Deterministic client/capability JSON-RPC codes — retrying won't help. Other
  * codes (e.g. -32603 internal, server-defined -32000..-32099) are transient. */
@@ -52,9 +53,12 @@ export interface EvmRpcOptions {
   url: string;
   fetchFn?: typeof fetch;
   retry?: RetryOptions;
+  /** Optional limiter; each request (incl. retries) acquires one permit. */
+  rateLimiter?: RateLimiter;
 }
 
 const DEFAULT_RETRY: RetryOptions = { retries: 5, baseMs: 250 };
+const NO_LIMIT: RateLimiter = { acquire: async () => {} };
 
 const toBlockTag = (block: number): string => `0x${block.toString(16)}`;
 
@@ -90,25 +94,44 @@ function normalizeTx(tx: RawTxJson): RawTx {
 export function createEvmRpc(opts: EvmRpcOptions): EvmRpc {
   const fetchFn = opts.fetchFn ?? fetch;
   const retry = opts.retry ?? DEFAULT_RETRY;
+  const limiter = opts.rateLimiter ?? NO_LIMIT;
   let id = 0;
 
   async function request<T>(method: string, params: unknown[]): Promise<T> {
-    return withRetry(async (signal) => {
-      const res = await fetchFn(opts.url, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }),
-        signal,
-      });
-      if (!res.ok) {
-        throw new HttpResponseError(res.status, `EVM RPC HTTP ${res.status} for ${method}`);
-      }
-      const json = (await res.json()) as { result?: T; error?: { code: number; message: string } };
-      if (json.error) {
-        throw new RpcError(json.error.code, `${method}: ${json.error.message}`);
-      }
-      return json.result as T;
-    }, retry);
+    return withRetry(
+      async (signal) => {
+        const res = await fetchFn(opts.url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }),
+          signal,
+        });
+        if (!res.ok) {
+          throw new HttpResponseError(
+            res.status,
+            `EVM RPC HTTP ${res.status} for ${method}`,
+            parseRetryAfter(res.headers?.get('retry-after') ?? null),
+          );
+        }
+        const json = (await res.json()) as {
+          result?: T;
+          error?: { code: number; message: string };
+        };
+        if (json.error) {
+          throw new RpcError(json.error.code, `${method}: ${json.error.message}`);
+        }
+        return json.result as T;
+      },
+      {
+        ...retry,
+        // Compose with any caller-provided hook; acquire last so a slow caller hook
+        // doesn't hold a reserved permit (and a throwing one never consumes one).
+        beforeAttempt: async () => {
+          await retry.beforeAttempt?.();
+          await limiter.acquire(1);
+        },
+      },
+    );
   }
 
   return {

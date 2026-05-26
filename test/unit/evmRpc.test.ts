@@ -131,6 +131,67 @@ describe('evmRpc', () => {
     expect(fetchFn).toHaveBeenCalledTimes(2);
   });
 
+  it('acquires a rate-limit permit per attempt (including retries)', async () => {
+    const acquire = vi.fn().mockResolvedValue(undefined);
+    const fetchFn = vi
+      .fn()
+      .mockResolvedValueOnce(httpFail(502))
+      .mockResolvedValueOnce(rpcOk('0x5'));
+    const rpc = createEvmRpc({ url: 'https://evm', fetchFn, retry, rateLimiter: { acquire } });
+    expect(await rpc.headBlockNumber()).toBe(5);
+    expect(acquire).toHaveBeenCalledTimes(2); // initial attempt + 1 retry
+    expect(acquire).toHaveBeenCalledWith(1);
+  });
+
+  it('composes a caller-provided beforeAttempt with the limiter (caller first, acquire last)', async () => {
+    const order: string[] = [];
+    const callerHook = vi.fn(async () => {
+      order.push('caller');
+    });
+    const acquire = vi.fn(async () => {
+      order.push('acquire');
+    });
+    const fetchFn = vi.fn().mockResolvedValue(rpcOk('0x1'));
+    const rpc = createEvmRpc({
+      url: 'https://evm',
+      fetchFn,
+      retry: { ...retry, beforeAttempt: callerHook },
+      rateLimiter: { acquire },
+    });
+    await rpc.headBlockNumber();
+    expect(callerHook).toHaveBeenCalledTimes(1);
+    expect(acquire).toHaveBeenCalledTimes(1);
+    expect(order).toEqual(['caller', 'acquire']);
+  });
+
+  it('does not count limiter wait against the per-attempt timeout', async () => {
+    const acquire = vi.fn(() => new Promise<void>((r) => setTimeout(r, 30))); // 30ms > timeout
+    const fetchFn = vi.fn().mockResolvedValue(rpcOk('0x1'));
+    const rpc = createEvmRpc({
+      url: 'https://evm',
+      fetchFn,
+      rateLimiter: { acquire },
+      retry: { retries: 0, baseMs: 1, timeoutMs: 20, sleep: () => Promise.resolve() },
+    });
+    await expect(rpc.headBlockNumber()).resolves.toBe(1); // gate is outside the timeout
+  });
+
+  it('attaches a parsed Retry-After to the HttpResponseError', async () => {
+    const res429 = {
+      ok: false,
+      status: 429,
+      headers: { get: (k: string) => (k.toLowerCase() === 'retry-after' ? '2' : null) },
+      json: async () => ({}),
+    } as unknown as Response;
+    const fetchFn = vi.fn().mockResolvedValue(res429);
+    const rpc = createEvmRpc({
+      url: 'https://evm',
+      fetchFn,
+      retry: { retries: 0, baseMs: 1, sleep: () => Promise.resolve() },
+    });
+    await expect(rpc.headBlockNumber()).rejects.toMatchObject({ status: 429, retryAfterMs: 2000 });
+  });
+
   it('forwards an AbortSignal to fetch when a timeout is set', async () => {
     const fetchFn = vi.fn(async (_url: unknown, init: { signal?: AbortSignal }) => {
       expect(init.signal).toBeInstanceOf(AbortSignal);

@@ -1,15 +1,31 @@
 /** An HTTP response with a non-2xx status. `retryable` is true for transient
- * statuses (5xx, 429) and false for deterministic client errors (4xx). */
+ * statuses (5xx, 429) and false for deterministic client errors (4xx).
+ * `retryAfterMs` carries a parsed `Retry-After` hint when the server sent one. */
 export class HttpResponseError extends Error {
   readonly retryable: boolean;
   constructor(
     public readonly status: number,
     message: string,
+    public readonly retryAfterMs?: number,
   ) {
     super(message);
     this.name = 'HttpResponseError';
     this.retryable = status >= 500 || status === 429;
   }
+}
+
+/**
+ * Parse a `Retry-After` header (RFC 7231: delay-seconds or an HTTP-date) into ms,
+ * or `undefined` when absent/unparseable. Negative/past values clamp to 0.
+ */
+export function parseRetryAfter(value: string | null): number | undefined {
+  if (value == null) return undefined;
+  const trimmed = value.trim();
+  if (trimmed === '') return undefined;
+  if (/^\d+$/.test(trimmed)) return Number(trimmed) * 1000;
+  const dateMs = Date.parse(trimmed);
+  if (Number.isNaN(dateMs)) return undefined;
+  return Math.max(0, dateMs - Date.now());
 }
 
 export interface RetryOptions {
@@ -27,6 +43,9 @@ export interface RetryOptions {
   onRetry?: (attempt: number, err: unknown) => void;
   /** Classifies whether an error is worth retrying; defaults to `defaultIsRetryable`. */
   isRetryable?: (err: unknown) => boolean;
+  /** Runs before every attempt (incl. retries), outside the timeout — e.g. a rate-limit
+   * gate. Its wait is intentionally not counted against `timeoutMs`. */
+  beforeAttempt?: () => Promise<void>;
 }
 
 /**
@@ -80,6 +99,9 @@ export async function withRetry<T>(
   let lastErr: unknown;
 
   for (let attempt = 0; attempt <= opts.retries; attempt++) {
+    // Gate (e.g. rate limiter) runs outside the try/timeout: its wait must neither be
+    // mis-retried as a request failure nor count against the per-attempt timeout.
+    await opts.beforeAttempt?.();
     try {
       return opts.timeoutMs ? await withTimeout(fn, opts.timeoutMs) : await fn();
     } catch (err) {
@@ -88,7 +110,8 @@ export async function withRetry<T>(
       opts.onRetry?.(attempt + 1, err);
       const backoff = opts.baseMs * 2 ** attempt;
       const jitter = backoff * 0.5 * random(); // 0–50% extra
-      await sleep(backoff + jitter);
+      const retryAfterMs = (err as { retryAfterMs?: number } | null)?.retryAfterMs ?? 0;
+      await sleep(Math.max(backoff + jitter, retryAfterMs));
     }
   }
   throw lastErr;

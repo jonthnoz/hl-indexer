@@ -79,8 +79,15 @@ All via env (see `.env.example`). Only `MONGODB_URI` is required; the rest defau
 | `FROM_TIME_DEFAULT` / `FROM_TIME_OVERRIDES`                     | recent / —                         | Backfill start (ms); unset = a recent fixed start (fast first run), `0` = full history; per-wallet `0xaddr=ms;…` overrides |
 | `INGEST_POLL_MS` / `RESOLVE_POLL_MS`                            | `15000` / `10000`                  | Loop intervals                                                                                                             |
 | `RESOLVE_MAX_ATTEMPTS`                                          | `10`                               | Retry budget before a record is marked `unresolved`                                                                        |
+| `RESOLVE_BATCH_SIZE`                                            | `25`                               | Pending records resolved per cycle (smaller = steadier, more crash-resilient backfill progress)                            |
 | `HTTP_TIMEOUT_MS` / `HTTP_MAX_RETRIES` / `HTTP_BACKOFF_BASE_MS` | `15000` / `5` / `250`              | RPC/HTTP resilience                                                                                                        |
+| `HYPEREVM_RPC_MAX_RPM` / `HYPEREVM_FALLBACK_RPC_MAX_RPM`        | `90` / `0`                         | Primary EVM RPC request/min pacing (`0` disables); fallback unthrottled by default                                         |
+| `HL_INFO_MAX_WEIGHT_PER_MIN`                                    | `1000`                             | HL info API weight/min pacing (`0` disables); each `/info` call is weight 20                                               |
 | `PORT` / `LOG_LEVEL`                                            | `3000` / `info`                    |                                                                                                                            |
+
+A client-side token bucket paces outbound requests _under_ each endpoint's published limit (EVM RPC is
+count-limited, the HL info API is weight-limited), so backfill and bursts stay within budget instead of
+relying on reactive 429 backoff. A `Retry-After` header is honored if a 429 carries one.
 
 ## REST API
 

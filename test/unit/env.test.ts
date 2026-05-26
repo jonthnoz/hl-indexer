@@ -17,6 +17,7 @@ describe('loadConfig', () => {
     expect(cfg.fromTimeDefault).toBe(DEFAULT_FROM_TIME_MS);
     expect(cfg.wallets).toEqual(SEED_WALLETS);
     expect(cfg.hyperevmFallbackRpcUrl).toBeUndefined();
+    expect(cfg.resolveBatchSize).toBe(25);
   });
 
   it('uses an explicit FROM_TIME_DEFAULT (0 = genesis) and rejects a malformed one', () => {
@@ -85,6 +86,7 @@ describe('loadConfig', () => {
     expect(() => loadConfig({ ...base, RESOLVE_POLL_MS: '0' })).toThrow();
     expect(() => loadConfig({ ...base, HTTP_TIMEOUT_MS: '0' })).toThrow();
     expect(() => loadConfig({ ...base, RESOLVE_MAX_ATTEMPTS: '0' })).toThrow();
+    expect(() => loadConfig({ ...base, RESOLVE_BATCH_SIZE: '0' })).toThrow();
     expect(() => loadConfig({ ...base, HYPEREVM_CHAIN_ID: '0' })).toThrow();
     expect(() => loadConfig({ ...base, INGEST_POLL_MS: '-1' })).toThrow();
   });
@@ -100,5 +102,18 @@ describe('loadConfig', () => {
     expect(loadConfig({ ...base, FROM_TIME_DEFAULT: '0' }).fromTimeDefault).toBe(0);
     expect(loadConfig({ ...base, HTTP_MAX_RETRIES: '0' }).httpMaxRetries).toBe(0);
     expect(loadConfig({ ...base, HTTP_BACKOFF_BASE_MS: '0' }).httpBackoffBaseMs).toBe(0);
+  });
+
+  it('applies rate-limit defaults and accepts 0 (disabled)', () => {
+    const cfg = loadConfig(base);
+    expect(cfg.hyperevmRpcMaxRpm).toBe(90);
+    expect(cfg.hyperevmFallbackRpcMaxRpm).toBe(0);
+    expect(cfg.hlInfoMaxWeightPerMin).toBe(1000);
+    expect(loadConfig({ ...base, HYPEREVM_RPC_MAX_RPM: '0' }).hyperevmRpcMaxRpm).toBe(0);
+  });
+
+  it('rejects negative rate-limit values', () => {
+    expect(() => loadConfig({ ...base, HYPEREVM_RPC_MAX_RPM: '-1' })).toThrow();
+    expect(() => loadConfig({ ...base, HL_INFO_MAX_WEIGHT_PER_MIN: '-5' })).toThrow();
   });
 });

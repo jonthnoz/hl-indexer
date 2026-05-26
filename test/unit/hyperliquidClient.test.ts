@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createHyperliquidClient } from '../../src/clients/hyperliquidClient.js';
+import { createHyperliquidClient, INFO_WEIGHT } from '../../src/clients/hyperliquidClient.js';
 
 const ok = (data: unknown) =>
   ({ ok: true, status: 200, json: async () => data }) as unknown as Response;
@@ -59,5 +59,32 @@ describe('hyperliquidClient', () => {
     const client = createHyperliquidClient({ infoUrl: 'https://hl/info', fetchFn, retry });
     await expect(client.spotMeta()).rejects.toThrow();
     expect(fetchFn).toHaveBeenCalledTimes(4); // retries(3) + 1
+  });
+
+  it('acquires INFO_WEIGHT permits per request', async () => {
+    const acquire = vi.fn().mockResolvedValue(undefined);
+    const fetchFn = vi.fn().mockResolvedValue(ok({ tokens: [] }));
+    const client = createHyperliquidClient({
+      infoUrl: 'https://hl/info',
+      fetchFn,
+      retry,
+      rateLimiter: { acquire },
+    });
+    await client.spotMeta();
+    expect(acquire).toHaveBeenCalledTimes(1);
+    expect(acquire).toHaveBeenCalledWith(INFO_WEIGHT);
+  });
+
+  it('acquires once per attempt, including retries', async () => {
+    const acquire = vi.fn().mockResolvedValue(undefined);
+    const fetchFn = vi.fn().mockResolvedValueOnce(fail(503)).mockResolvedValueOnce(ok([]));
+    const client = createHyperliquidClient({
+      infoUrl: 'https://hl/info',
+      fetchFn,
+      retry,
+      rateLimiter: { acquire },
+    });
+    await client.userNonFundingLedgerUpdates('0xU', 0);
+    expect(acquire).toHaveBeenCalledTimes(2);
   });
 });

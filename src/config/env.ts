@@ -80,9 +80,16 @@ const Schema = z.object({
   INGEST_POLL_MS: positiveInt(15_000),
   RESOLVE_POLL_MS: positiveInt(10_000),
   RESOLVE_MAX_ATTEMPTS: positiveInt(10),
+  RESOLVE_BATCH_SIZE: positiveInt(25),
   HTTP_TIMEOUT_MS: positiveInt(15_000),
   HTTP_MAX_RETRIES: nonNegInt(5),
   HTTP_BACKOFF_BASE_MS: nonNegInt(250),
+  // Request pacing (0 disables). Primary EVM RPC is count-limited (100 req/min); the HL
+  // info API is weight-limited (1200 weight/min, our calls are weight 20). Defaults sit
+  // under each real cap for headroom; the fallback RPC is unthrottled by default.
+  HYPEREVM_RPC_MAX_RPM: nonNegInt(90),
+  HYPEREVM_FALLBACK_RPC_MAX_RPM: nonNegInt(0),
+  HL_INFO_MAX_WEIGHT_PER_MIN: nonNegInt(1000),
   PORT: boundedInt(3000, z.coerce.number().int().positive().max(65535)),
   LOG_LEVEL: z.string().optional().default('info'),
 });
@@ -99,9 +106,13 @@ export interface Config {
   ingestPollMs: number;
   resolvePollMs: number;
   resolveMaxAttempts: number;
+  resolveBatchSize: number;
   httpTimeoutMs: number;
   httpMaxRetries: number;
   httpBackoffBaseMs: number;
+  hyperevmRpcMaxRpm: number;
+  hyperevmFallbackRpcMaxRpm: number;
+  hlInfoMaxWeightPerMin: number;
   port: number;
   logLevel: string;
 }
@@ -139,9 +150,13 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     ingestPollMs: p.INGEST_POLL_MS,
     resolvePollMs: p.RESOLVE_POLL_MS,
     resolveMaxAttempts: p.RESOLVE_MAX_ATTEMPTS,
+    resolveBatchSize: p.RESOLVE_BATCH_SIZE,
     httpTimeoutMs: p.HTTP_TIMEOUT_MS,
     httpMaxRetries: p.HTTP_MAX_RETRIES,
     httpBackoffBaseMs: p.HTTP_BACKOFF_BASE_MS,
+    hyperevmRpcMaxRpm: p.HYPEREVM_RPC_MAX_RPM,
+    hyperevmFallbackRpcMaxRpm: p.HYPEREVM_FALLBACK_RPC_MAX_RPM,
+    hlInfoMaxWeightPerMin: p.HL_INFO_MAX_WEIGHT_PER_MIN,
     port: p.PORT,
     logLevel: p.LOG_LEVEL,
   };
