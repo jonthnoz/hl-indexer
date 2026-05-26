@@ -4,6 +4,11 @@
 
 // Primary loop
 export const POLL_INTERVAL_MS = 2_000;
+// First-run anchor when no cursor exists and START_BLOCK is unset: head − this.
+export const DEFAULT_BACKFILL_BLOCKS = 50_000;
+// Min gap between primary-loop-forced spotMeta refreshes (on structural-unknown
+// system addresses), so a backfill through since-unlinked tokens can't storm.
+export const FORCED_REFRESH_COOLDOWN_MS = 30_000;
 
 // Backfill (catch-up over a large range uses batched block fetches)
 export const BACKFILL_BATCH_THRESHOLD_BLOCKS = 100;
