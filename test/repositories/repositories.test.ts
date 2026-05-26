@@ -1,0 +1,343 @@
+import { MongoMemoryServer } from "mongodb-memory-server";
+import mongoose from "mongoose";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+
+import { TransferStatus, UnclassifiedReason } from "../../src/domain/types.js";
+import { connectMongo, createIndexes, disconnectMongo } from "../../src/repositories/mongo.js";
+import { TransferModel, WorkerHealthModel } from "../../src/repositories/models.js";
+import { advanceCursor, readCursor } from "../../src/repositories/cursor.js";
+import {
+  bumpCanary,
+  bumpEnrichment,
+  bumpPrimary,
+  bumpTokenRefresh,
+  readWorkerHealth,
+} from "../../src/repositories/workerHealth.js";
+import {
+  countByStatus,
+  findClaimedHashes,
+  findCollisionPeers,
+  findUnknownSystemAddressRows,
+  incEnrichAttempts,
+  promoteToPending,
+  setEnrichFailed,
+  updateStatusMatched,
+  upsertPending,
+  upsertUnclassified,
+} from "../../src/repositories/transfers.js";
+
+let mongod: MongoMemoryServer;
+
+const TS = new Date("2026-05-22T10:00:00Z");
+const WALLET = "0xd03df9c0a0b13e3c92e3aa3a8c7c5e5d1e1f0a01";
+const SYS = "0x2000000000000000000000000000000000000001";
+
+function pending(block: number, txIndex: number, over: Partial<Parameters<typeof upsertPending>[0]> = {}) {
+  return {
+    evmTxHash: `0xhash${block}_${txIndex}`,
+    evmTxHashOfficial: `0xofficial${block}_${txIndex}`,
+    evmBlockNumber: block,
+    evmTransactionIndex: txIndex,
+    evmTimestamp: TS,
+    receiverWallet: WALLET,
+    amountWei: 1000n,
+    amountFormatted: "0.000001",
+    tokenName: "PURR",
+    tokenSystemAddress: SYS,
+    tokenEvmContract: "0x9b498c3c8a0b8cd8ba1d9851d40d186f1872b44e",
+    tokenContractMismatch: false,
+    ...over,
+  };
+}
+
+beforeAll(async () => {
+  mongod = await MongoMemoryServer.create();
+  await connectMongo(mongod.getUri());
+  await createIndexes();
+}, 120_000);
+
+afterAll(async () => {
+  await disconnectMongo();
+  await mongod.stop();
+});
+
+afterEach(async () => {
+  await TransferModel.deleteMany({});
+  await WorkerHealthModel.deleteMany({});
+  await mongoose.connection.collection("cursor").deleteMany({});
+});
+
+describe("indices", () => {
+  it("creates the five expected transfer indices", async () => {
+    const indexes = await TransferModel.collection.indexes();
+    const keys = indexes.map((i) => JSON.stringify(i.key));
+    expect(keys).toContain(JSON.stringify({ receiverWallet: 1, evmBlockNumber: -1, evmTransactionIndex: -1 }));
+    expect(keys).toContain(JSON.stringify({ senderWallet: 1, evmBlockNumber: -1, evmTransactionIndex: -1 }));
+    expect(keys).toContain(JSON.stringify({ evmBlockNumber: 1, evmTransactionIndex: 1 }));
+    expect(keys).toContain(JSON.stringify({ hlTxHash: 1 }));
+    expect(keys).toContain(JSON.stringify({ status: 1, evmBlockNumber: 1, evmTransactionIndex: 1 }));
+  });
+
+  it("makes (evmBlockNumber, evmTransactionIndex) unique", async () => {
+    const idx = (await TransferModel.collection.indexes()).find(
+      (i) => JSON.stringify(i.key) === JSON.stringify({ evmBlockNumber: 1, evmTransactionIndex: 1 }),
+    );
+    expect(idx?.unique).toBe(true);
+  });
+
+  it("makes hlTxHash partial-unique", async () => {
+    const idx = (await TransferModel.collection.indexes()).find(
+      (i) => JSON.stringify(i.key) === JSON.stringify({ hlTxHash: 1 }),
+    );
+    expect(idx?.unique).toBe(true);
+    expect(idx?.partialFilterExpression).toBeDefined();
+  });
+});
+
+describe("upsertPending idempotency", () => {
+  it("ignores a second upsert at the same (block, txIndex)", async () => {
+    await upsertPending(pending(1000, 0));
+    // Second upsert with a *different* payload at the same key must be a no-op.
+    await upsertPending(pending(1000, 0, { evmTxHash: "0xDIFFERENT", amountWei: 9999n }));
+    const docs = await TransferModel.find({ evmBlockNumber: 1000, evmTransactionIndex: 0 }).lean();
+    expect(docs).toHaveLength(1);
+    expect(docs[0]?.evmTxHash).toBe("0xhash1000_0");
+    expect(docs[0]?.amountWei).toBe("1000");
+  });
+
+  it("does not clobber an enriched row on replay", async () => {
+    await upsertPending(pending(1000, 0));
+    const row = await TransferModel.findOne({ evmBlockNumber: 1000, evmTransactionIndex: 0 }).lean();
+    await updateStatusMatched(row!._id, {
+      hlTxHash: "0xhlmatch",
+      hlTimestamp: TS,
+      senderWallet: WALLET,
+    });
+    // Replay the same block — the matched row must survive.
+    await upsertPending(pending(1000, 0));
+    const after = await TransferModel.findOne({ evmBlockNumber: 1000, evmTransactionIndex: 0 }).lean();
+    expect(after?.status).toBe(TransferStatus.Matched);
+    expect(after?.hlTxHash).toBe("0xhlmatch");
+  });
+
+  it("leaves updatedAt unchanged on a no-op replay, advances it on a real attempt", async () => {
+    await upsertPending(pending(1000, 0));
+    const first = await TransferModel.findOne({ evmBlockNumber: 1000, evmTransactionIndex: 0 }).lean();
+    expect(first!.updatedAt.getTime()).toBe(first!.createdAt.getTime()); // fresh: updatedAt == createdAt
+    await new Promise((r) => setTimeout(r, 10));
+    await upsertPending(pending(1000, 0)); // replay
+    const afterReplay = await TransferModel.findOne({ evmBlockNumber: 1000, evmTransactionIndex: 0 }).lean();
+    expect(afterReplay!.updatedAt.getTime()).toBe(first!.updatedAt.getTime()); // no-op: unchanged
+    await new Promise((r) => setTimeout(r, 10));
+    await incEnrichAttempts(first!._id, "no candidates"); // genuine attempt bumps updatedAt
+    const afterAttempt = await TransferModel.findOne({ evmBlockNumber: 1000, evmTransactionIndex: 0 }).lean();
+    expect(afterAttempt!.updatedAt.getTime()).toBeGreaterThan(first!.updatedAt.getTime());
+  });
+});
+
+describe("updateStatusMatched clears stale enrich error", () => {
+  it("unsets lastEnrichError on match, preserves enrichAttempts", async () => {
+    await upsertPending(pending(1000, 0));
+    const row = await TransferModel.findOne({}).lean();
+    await incEnrichAttempts(row!._id, "no candidates matched (window: 120s)");
+    await updateStatusMatched(row!._id, { hlTxHash: "0xok", hlTimestamp: TS, senderWallet: WALLET });
+    const after = await TransferModel.findOne({ _id: row!._id }).lean();
+    expect(after?.status).toBe(TransferStatus.Matched);
+    expect(after?.lastEnrichError).toBeUndefined();
+    expect(after?.enrichAttempts).toBe(1);
+    expect(
+      await TransferModel.countDocuments({
+        status: TransferStatus.Matched,
+        lastEnrichError: { $exists: true },
+      }),
+    ).toBe(0);
+  });
+});
+
+describe("partial-unique hlTxHash", () => {
+  it("rejects a second matched row claiming the same HL hash", async () => {
+    await upsertPending(pending(1000, 0));
+    await upsertPending(pending(1001, 0));
+    const [a, b] = await TransferModel.find({}).sort({ evmBlockNumber: 1 }).lean();
+    await updateStatusMatched(a!._id, { hlTxHash: "0xclaim", hlTimestamp: TS, senderWallet: WALLET });
+    await expect(
+      updateStatusMatched(b!._id, { hlTxHash: "0xclaim", hlTimestamp: TS, senderWallet: WALLET }),
+    ).rejects.toMatchObject({ code: 11000 });
+  });
+
+  it("allows many rows with no hlTxHash (partial filter excludes them)", async () => {
+    await upsertPending(pending(1000, 0));
+    await upsertPending(pending(1001, 0));
+    await upsertPending(pending(1002, 0));
+    expect(await countByStatus(TransferStatus.PendingHl)).toBe(3);
+  });
+});
+
+describe("findCollisionPeers", () => {
+  it("returns pending_hl and enrich_failed in (block, txIndex) order, excludes matched", async () => {
+    await upsertPending(pending(1002, 0));
+    await upsertPending(pending(1000, 0));
+    await upsertPending(pending(1001, 0));
+    const rows = await TransferModel.find({}).sort({ evmBlockNumber: 1 }).lean();
+    await updateStatusMatched(rows[0]!._id, { hlTxHash: "0xm", hlTimestamp: TS, senderWallet: WALLET });
+    await setEnrichFailed(rows[1]!._id, "budget exhausted");
+
+    const peers = await findCollisionPeers({
+      receiverWallet: WALLET,
+      tokenSystemAddress: SYS,
+      amountWei: 1000n,
+      startTime: new Date(TS.getTime() - 120_000),
+      endTime: TS,
+    });
+    // block 1000 is matched (excluded); 1001 (enrich_failed) and 1002 (pending) remain, in order.
+    expect(peers.map((p) => p.evmBlockNumber)).toEqual([1001, 1002]);
+  });
+});
+
+describe("findClaimedHashes", () => {
+  it("returns only hashes held by matched rows", async () => {
+    await upsertPending(pending(1000, 0));
+    const row = await TransferModel.findOne({}).lean();
+    await updateStatusMatched(row!._id, { hlTxHash: "0xheld", hlTimestamp: TS, senderWallet: WALLET });
+    const claimed = await findClaimedHashes(["0xheld", "0xnotheld"]);
+    expect([...claimed]).toEqual(["0xheld"]);
+  });
+
+  it("returns empty for an empty query", async () => {
+    expect((await findClaimedHashes([])).size).toBe(0);
+  });
+});
+
+describe("unclassified recovery", () => {
+  it("findUnknownSystemAddressRows filters by reason", async () => {
+    await upsertUnclassified({
+      evmTxHash: "0xa",
+      evmTxHashOfficial: "0xoa",
+      evmBlockNumber: 1000,
+      evmTransactionIndex: 0,
+      evmTimestamp: TS,
+      reason: UnclassifiedReason.UnknownSystemAddress,
+      tokenSystemAddress: SYS,
+      rawInput: "0xdeadbeef",
+    });
+    await upsertUnclassified({
+      evmTxHash: "0xb",
+      evmTxHashOfficial: "0xob",
+      evmBlockNumber: 1001,
+      evmTransactionIndex: 0,
+      evmTimestamp: TS,
+      reason: UnclassifiedReason.UnknownSelector,
+      tokenSystemAddress: SYS,
+      rawInput: "0xfeedface",
+    });
+    const rows = await findUnknownSystemAddressRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.evmBlockNumber).toBe(1000);
+    // rawInput-only row: no decoded fields — can't be promoted to pending_hl by address resolution alone.
+    expect(rows[0]?.rawInput).toBe("0xdeadbeef");
+    expect(rows[0]?.receiverWallet).toBeUndefined();
+    expect(rows[0]?.amountWei).toBeUndefined();
+  });
+
+  it("findUnknownSystemAddressRows returns decoded payload for ERC20-shaped rows", async () => {
+    await upsertUnclassified({
+      evmTxHash: "0xc",
+      evmTxHashOfficial: "0xoc",
+      evmBlockNumber: 1002,
+      evmTransactionIndex: 0,
+      evmTimestamp: TS,
+      reason: UnclassifiedReason.UnknownSystemAddress,
+      tokenSystemAddress: SYS,
+      receiverWallet: WALLET,
+      amountWei: 1000n,
+      tokenEvmContract: "0x9b498c3c8a0b8cd8ba1d9851d40d186f1872b44e",
+    });
+    const rows = await findUnknownSystemAddressRows();
+    const row = rows[0];
+    expect(row?.receiverWallet).toBe(WALLET);
+    expect(row?.amountWei).toBe("1000"); // string, not bigint — the caller parses
+    expect(row?.tokenEvmContract).toBe("0x9b498c3c8a0b8cd8ba1d9851d40d186f1872b44e");
+    expect(row?.rawInput).toBeUndefined();
+  });
+
+  it("promoteToPending flips status atomically and is a no-op on the second call", async () => {
+    await upsertUnclassified({
+      evmTxHash: "0xa",
+      evmTxHashOfficial: "0xoa",
+      evmBlockNumber: 1000,
+      evmTransactionIndex: 0,
+      evmTimestamp: TS,
+      reason: UnclassifiedReason.UnknownSystemAddress,
+      tokenSystemAddress: SYS,
+      receiverWallet: WALLET,
+      amountWei: 1000n,
+    });
+    const row = await TransferModel.findOne({}).lean();
+    const fields = {
+      receiverWallet: WALLET,
+      amountWei: 1000n,
+      amountFormatted: "0.000001",
+      tokenName: "PURR",
+      tokenEvmContract: "0x9b498c3c8a0b8cd8ba1d9851d40d186f1872b44e",
+      tokenContractMismatch: false,
+    };
+    expect(await promoteToPending(row!._id, fields)).toBe(true);
+    expect(await promoteToPending(row!._id, fields)).toBe(false); // already promoted
+
+    const after = await TransferModel.findOne({ _id: row!._id }).lean();
+    expect(after?.status).toBe(TransferStatus.PendingHl);
+    expect(after?.tokenName).toBe("PURR");
+    expect(after?.unclassifiedReason).toBeUndefined();
+    expect(after?.rawInput).toBeUndefined();
+  });
+});
+
+describe("cursor", () => {
+  it("returns null before init, then the advanced value", async () => {
+    expect(await readCursor()).toBeNull();
+    await advanceCursor(35_000_000);
+    expect(await readCursor()).toBe(35_000_000);
+    await advanceCursor(35_000_001);
+    expect(await readCursor()).toBe(35_000_001);
+  });
+});
+
+describe("workerHealth", () => {
+  it("reconciles four concurrent loop writers into one doc", async () => {
+    const now = new Date();
+    await Promise.all([
+      bumpPrimary({ heartbeatAt: now, archiveOk: true, chainHeadBlockNumber: 100, chainHeadCheckedAt: now }),
+      bumpEnrichment({ heartbeatAt: now, enrichmentQueueDepth: 3, oldestQueuedAgeMs: 1500 }),
+      bumpCanary({
+        heartbeatAt: now,
+        officialOk: true,
+        lastCanaryStatus: "ok",
+        canaryOkCount: 5,
+        canaryDriftCount: 0,
+        canaryUnavailableCount: 1,
+        paused: false,
+      }),
+      bumpTokenRefresh({ heartbeatAt: now, tokenMapRefreshedAt: now }),
+    ]);
+
+    const snap = await readWorkerHealth();
+    expect(snap?.primaryHeartbeatAt).toBeInstanceOf(Date);
+    expect(snap?.chainHeadBlockNumber).toBe(100);
+    expect(snap?.enrichmentQueueDepth).toBe(3);
+    expect(snap?.oldestQueuedAgeMs).toBe(1500);
+    expect(snap?.canaryOkCount).toBe(5);
+    expect(snap?.officialOk).toBe(true);
+    expect(snap?.tokenMapRefreshedAt).toBeInstanceOf(Date);
+  });
+
+  it("stores oldestQueuedAgeMs = null when the queue is empty", async () => {
+    await bumpEnrichment({ heartbeatAt: new Date(), enrichmentQueueDepth: 0, oldestQueuedAgeMs: null });
+    const snap = await readWorkerHealth();
+    expect(snap?.enrichmentQueueDepth).toBe(0);
+    expect(snap?.oldestQueuedAgeMs).toBeNull();
+  });
+
+  it("returns null before the worker first writes", async () => {
+    expect(await readWorkerHealth()).toBeNull();
+  });
+});

@@ -1,0 +1,264 @@
+// Typed access to the `transfers` collection. The only module that touches
+// the Transfer model directly.
+
+import type { Types } from "mongoose";
+
+import type { TransferStatus, UnclassifiedReason } from "../domain/types.js";
+import { TransferStatus as Status, UnclassifiedReason as Reason } from "../domain/types.js";
+import { TransferModel } from "./models.js";
+
+/** EVM-side metadata common to every persisted row. */
+interface EvmIdentity {
+  evmTxHash: string;
+  evmTxHashOfficial: string;
+  evmBlockNumber: number;
+  evmTransactionIndex: number;
+  evmTimestamp: Date;
+}
+
+export interface PendingUpsert extends EvmIdentity {
+  receiverWallet: string;
+  amountWei: bigint;
+  amountFormatted: string;
+  tokenName: string;
+  tokenSystemAddress: string;
+  tokenEvmContract: string | null;
+  tokenContractMismatch: boolean;
+}
+
+export interface UnclassifiedUpsert extends EvmIdentity {
+  reason: UnclassifiedReason;
+  tokenSystemAddress: string;
+  receiverWallet?: string;
+  amountWei?: bigint;
+  tokenEvmContract?: string | null;
+  rawInput?: string;
+}
+
+/** Fields the classifier resolves when an `unknown_system_address` row finally maps. */
+export interface PromotionFields {
+  receiverWallet: string;
+  amountWei: bigint;
+  amountFormatted: string;
+  tokenName: string;
+  tokenEvmContract: string | null;
+  tokenContractMismatch: boolean;
+}
+
+export interface PeerRow {
+  _id: Types.ObjectId;
+  evmBlockNumber: number;
+  evmTransactionIndex: number;
+}
+
+const ACTIVE_PEER_STATUSES = [Status.PendingHl, Status.EnrichFailed];
+
+/**
+ * Insert a freshly-classified bridge as `pending_hl`. Idempotent on
+ * `(evmBlockNumber, evmTransactionIndex)` via `$setOnInsert` — replaying a
+ * block never clobbers a row that's since been enriched.
+ */
+export async function upsertPending(input: PendingUpsert): Promise<void> {
+  const now = new Date();
+  await TransferModel.updateOne(
+    { evmBlockNumber: input.evmBlockNumber, evmTransactionIndex: input.evmTransactionIndex },
+    {
+      $setOnInsert: {
+        evmTxHash: input.evmTxHash,
+        evmTxHashOfficial: input.evmTxHashOfficial,
+        evmTimestamp: input.evmTimestamp,
+        receiverWallet: input.receiverWallet,
+        amountWei: input.amountWei.toString(),
+        amountFormatted: input.amountFormatted,
+        tokenName: input.tokenName,
+        tokenSystemAddress: input.tokenSystemAddress,
+        tokenEvmContract: input.tokenEvmContract,
+        tokenContractMismatch: input.tokenContractMismatch,
+        status: Status.PendingHl,
+        enrichAttempts: 0,
+        createdAt: now,
+        updatedAt: now,
+      },
+    },
+    // timestamps:false so a replay onto an existing row is a true no-op —
+    // we stamp createdAt/updatedAt ourselves only on insert. The sweeper's
+    // retry clock depends on updatedAt not drifting on replays.
+    { upsert: true, timestamps: false },
+  );
+}
+
+/** Insert a detected-but-unclassified row. Idempotent like `upsertPending`. */
+export async function upsertUnclassified(input: UnclassifiedUpsert): Promise<void> {
+  const now = new Date();
+  await TransferModel.updateOne(
+    { evmBlockNumber: input.evmBlockNumber, evmTransactionIndex: input.evmTransactionIndex },
+    {
+      $setOnInsert: {
+        evmTxHash: input.evmTxHash,
+        evmTxHashOfficial: input.evmTxHashOfficial,
+        evmTimestamp: input.evmTimestamp,
+        tokenSystemAddress: input.tokenSystemAddress,
+        status: Status.Unclassified,
+        unclassifiedReason: input.reason,
+        enrichAttempts: 0,
+        createdAt: now,
+        updatedAt: now,
+        ...(input.receiverWallet !== undefined && { receiverWallet: input.receiverWallet }),
+        ...(input.amountWei !== undefined && { amountWei: input.amountWei.toString() }),
+        ...(input.tokenEvmContract !== undefined && { tokenEvmContract: input.tokenEvmContract }),
+        ...(input.rawInput !== undefined && { rawInput: input.rawInput }),
+      },
+    },
+    { upsert: true, timestamps: false },
+  );
+}
+
+/**
+ * Collision-group peers for the enricher: same `(receiverWallet,
+ * tokenSystemAddress, amountWei)` inside the lookback window, in
+ * `(block, txIndex)` ASC order. Includes `enrich_failed` rows — they
+ * hold their chronological slot.
+ */
+export async function findCollisionPeers(query: {
+  receiverWallet: string;
+  tokenSystemAddress: string;
+  amountWei: bigint;
+  startTime: Date;
+  endTime: Date;
+}): Promise<PeerRow[]> {
+  const rows = await TransferModel.find(
+    {
+      receiverWallet: query.receiverWallet,
+      tokenSystemAddress: query.tokenSystemAddress,
+      amountWei: query.amountWei.toString(),
+      status: { $in: ACTIVE_PEER_STATUSES },
+      evmTimestamp: { $gte: query.startTime, $lte: query.endTime },
+    },
+    { evmBlockNumber: 1, evmTransactionIndex: 1 },
+  )
+    .sort({ evmBlockNumber: 1, evmTransactionIndex: 1 })
+    .lean()
+    .exec();
+  return rows.map((r) => ({
+    _id: r._id,
+    evmBlockNumber: r.evmBlockNumber,
+    evmTransactionIndex: r.evmTransactionIndex,
+  }));
+}
+
+/** HL hashes already claimed by matched rows, for candidate exclusion. */
+export async function findClaimedHashes(hashes: readonly string[]): Promise<Set<string>> {
+  if (hashes.length === 0) return new Set();
+  const rows = await TransferModel.find(
+    { hlTxHash: { $in: hashes }, status: Status.Matched },
+    { hlTxHash: 1 },
+  )
+    .lean()
+    .exec();
+  return new Set(rows.map((r) => r.hlTxHash).filter((h): h is string => typeof h === "string"));
+}
+
+/**
+ * `unknown_system_address` row with enough persisted payload for the
+ * token-refresh recovery sweep to act. Rows decoded from an ERC20
+ * `transfer` carry `receiverWallet` + `amountWei` (promotable to
+ * `pending_hl` once the address resolves); rows with only `rawInput`
+ * can't be promoted by address resolution alone (selector still unknown).
+ * `amountWei` is the persisted string — callers parse to bigint.
+ */
+export interface UnknownSystemAddressRow extends PeerRow {
+  tokenSystemAddress: string;
+  receiverWallet?: string;
+  amountWei?: string;
+  tokenEvmContract?: string | null;
+  rawInput?: string;
+}
+
+/** `unknown_system_address` rows awaiting reclassification, oldest first. */
+export async function findUnknownSystemAddressRows(): Promise<UnknownSystemAddressRow[]> {
+  const rows = await TransferModel.find({
+    status: Status.Unclassified,
+    unclassifiedReason: Reason.UnknownSystemAddress,
+  })
+    .sort({ evmBlockNumber: 1, evmTransactionIndex: 1 })
+    .lean()
+    .exec();
+  return rows.map((r) => ({
+    _id: r._id,
+    evmBlockNumber: r.evmBlockNumber,
+    evmTransactionIndex: r.evmTransactionIndex,
+    tokenSystemAddress: r.tokenSystemAddress,
+    ...(r.receiverWallet !== undefined && { receiverWallet: r.receiverWallet }),
+    ...(r.amountWei !== undefined && { amountWei: r.amountWei }),
+    ...(r.tokenEvmContract !== undefined && { tokenEvmContract: r.tokenEvmContract }),
+    ...(r.rawInput !== undefined && { rawInput: r.rawInput }),
+  }));
+}
+
+/**
+ * Promote a reclassified `unknown_system_address` row to `pending_hl`.
+ * The status guard makes concurrent promotions a no-op (returns false).
+ */
+export async function promoteToPending(
+  id: Types.ObjectId,
+  fields: PromotionFields,
+): Promise<boolean> {
+  const res = await TransferModel.updateOne(
+    { _id: id, status: Status.Unclassified, unclassifiedReason: Reason.UnknownSystemAddress },
+    {
+      $set: {
+        status: Status.PendingHl,
+        receiverWallet: fields.receiverWallet,
+        amountWei: fields.amountWei.toString(),
+        amountFormatted: fields.amountFormatted,
+        tokenName: fields.tokenName,
+        tokenEvmContract: fields.tokenEvmContract,
+        tokenContractMismatch: fields.tokenContractMismatch,
+        enrichAttempts: 0,
+      },
+      $unset: { unclassifiedReason: "", rawInput: "" },
+    },
+  );
+  return res.modifiedCount === 1;
+}
+
+/** Finalise a successful match. May throw E11000 on the partial-unique hlTxHash index. */
+export async function updateStatusMatched(
+  id: Types.ObjectId,
+  match: { hlTxHash: string; hlTimestamp: Date; senderWallet: string },
+): Promise<void> {
+  await TransferModel.updateOne(
+    { _id: id },
+    {
+      $set: {
+        status: Status.Matched,
+        hlTxHash: match.hlTxHash,
+        hlTimestamp: match.hlTimestamp,
+        senderWallet: match.senderWallet,
+      },
+      // Clear any stale error from a prior failed attempt; enrichAttempts
+      // stays as a diagnostic counter.
+      $unset: { lastEnrichError: "" },
+    },
+  );
+}
+
+/** Record a failed enrichment attempt (no-match, partial, transient). */
+export async function incEnrichAttempts(id: Types.ObjectId, lastEnrichError: string): Promise<void> {
+  await TransferModel.updateOne(
+    { _id: id },
+    { $inc: { enrichAttempts: 1 }, $set: { lastEnrichError } },
+  );
+}
+
+/** Terminal transition after the retry budget is exhausted. */
+export async function setEnrichFailed(id: Types.ObjectId, lastEnrichError: string): Promise<void> {
+  await TransferModel.updateOne(
+    { _id: id },
+    { $set: { status: Status.EnrichFailed, lastEnrichError } },
+  );
+}
+
+export async function countByStatus(status: TransferStatus): Promise<number> {
+  return TransferModel.countDocuments({ status }).exec();
+}
