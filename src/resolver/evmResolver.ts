@@ -10,6 +10,7 @@ import {
 import { createSystemTxsResolver } from './systemTxsResolver.js';
 import { createBlockScanResolver } from './blockScanResolver.js';
 import type { BlockSource } from './blockSource.js';
+import type { Logger } from '../logger.js';
 
 export interface EvmResolver {
   /** Block window likely to contain the system tx for a Core action at `timeMs`.
@@ -27,6 +28,7 @@ export interface EvmResolverOptions {
   fallbackRpc?: EvmRpc;
   chainId: number;
   windowOpts?: BlockWindowOptions;
+  logger?: Pick<Logger, 'info'>;
 }
 
 /**
@@ -90,6 +92,10 @@ async function safeTimestampSec(rpc: EvmRpc, block: number): Promise<number | nu
 export async function createEvmResolver(opts: EvmResolverOptions): Promise<EvmResolver> {
   const primary = await probeSource(opts.primaryRpc, opts.chainId);
   const fallback = opts.fallbackRpc ? await probeSource(opts.fallbackRpc, opts.chainId) : undefined;
+  opts.logger?.info('evm resolver ready (method chosen by capability probe)', {
+    primaryMethod: primary.source,
+    fallbackMethod: fallback?.source ?? null,
+  });
 
   // Header reads for windowing fall back primary→fallback too (a `null` header is
   // normalized to a throw via `requireHeader`, so a pruned primary also routes to the
