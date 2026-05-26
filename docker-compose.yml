@@ -1,5 +1,5 @@
 # Three services: mongo, worker (indexer), api.
-# `docker compose up` works zero-config; override env via .env.
+# Copy .env.example to .env first, then `docker compose up`. Override env via .env.
 
 services:
   mongo:

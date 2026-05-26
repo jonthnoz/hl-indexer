@@ -1,6 +1,7 @@
 // System-tx detection and classification.
 
 import { recomputeOfficialHash } from "./phantomHash.js";
+import { looksLikeSystemAddress } from "./systemAddress.js";
 import type { ClassifyResult, RawEvmTx, TokenMeta } from "./types.js";
 import { UnclassifiedReason } from "./types.js";
 
@@ -19,13 +20,31 @@ export interface TokenLookup {
   has(systemAddress: string): boolean;
 }
 
-/** Detection predicate. `from` is checked against the known set, lowercased. */
+export type SystemTxKind = "ignore" | "known_system" | "structural_unknown";
+
+/**
+ * Triage a block tx for the primary loop. The gate is `type=0x0 &&
+ * gasPrice=0`; then `from` is either a known system address, a
+ * structurally-valid-but-unknown one (`structural_unknown` → the loop
+ * refreshes spotMeta and re-checks, persisting unknown_system_address
+ * if still unknown), or neither (`ignore`). Using this as the loop's
+ * filter — rather than `isSystemTx` alone — keeps the cache-miss path
+ * from being silently skipped.
+ */
+export function detectSystemTx(
+  tx: RawEvmTx,
+  knownSystemAddresses: ReadonlySet<string>,
+): SystemTxKind {
+  if (tx.type !== SYSTEM_TX_TYPE || tx.gasPrice !== SYSTEM_GAS_PRICE) return "ignore";
+  const from = tx.from.toLowerCase();
+  if (knownSystemAddresses.has(from)) return "known_system";
+  if (looksLikeSystemAddress(from)) return "structural_unknown";
+  return "ignore";
+}
+
+/** True only for a known system tx. Equivalent to `detectSystemTx(...) === "known_system"`. */
 export function isSystemTx(tx: RawEvmTx, knownSystemAddresses: ReadonlySet<string>): boolean {
-  return (
-    tx.type === SYSTEM_TX_TYPE &&
-    tx.gasPrice === SYSTEM_GAS_PRICE &&
-    knownSystemAddresses.has(tx.from.toLowerCase())
-  );
+  return detectSystemTx(tx, knownSystemAddresses) === "known_system";
 }
 
 /**

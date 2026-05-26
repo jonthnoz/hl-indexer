@@ -4,6 +4,7 @@ import {
   archiveSentinelOk,
   classify,
   decodeErc20Transfer,
+  detectSystemTx,
   isSystemTx,
   type TokenLookup,
 } from "../../src/domain/classifier.js";
@@ -87,6 +88,43 @@ describe("isSystemTx", () => {
   it("does NOT consider r=0x1 — that's canary-side", () => {
     const officialConventionTx = makeTx({ r: "0x0", s: "0x0", v: "0x7d1" });
     expect(isSystemTx(officialConventionTx, known)).toBe(true);
+  });
+});
+
+describe("detectSystemTx", () => {
+  const known = new Set([PURR_ADDR, HYPE_SYSTEM_ADDR]);
+
+  it("returns known_system for a known system address", () => {
+    expect(detectSystemTx(makeTx({}), known)).toBe("known_system");
+    expect(detectSystemTx(makeTx({ from: HYPE_SYSTEM_ADDR }), known)).toBe("known_system");
+  });
+
+  it("returns structural_unknown for a derived address not in the known set", () => {
+    expect(detectSystemTx(makeTx({ from: deriveSystemAddress(999) }), known)).toBe(
+      "structural_unknown",
+    );
+  });
+
+  it("returns structural_unknown for the HYPE shape against an empty set", () => {
+    expect(detectSystemTx(makeTx({ from: HYPE_SYSTEM_ADDR }), new Set())).toBe(
+      "structural_unknown",
+    );
+  });
+
+  it("returns ignore for a regular user address with valid gates", () => {
+    expect(detectSystemTx(makeTx({ from: "0xd03df9c0a0b13e3c92e3aa3a8c7c5e5d1e1f0a01" }), known)).toBe(
+      "ignore",
+    );
+  });
+
+  it("returns ignore when the type/gasPrice gates fail, even for a known from", () => {
+    expect(detectSystemTx(makeTx({ type: "0x2" }), known)).toBe("ignore");
+    expect(detectSystemTx(makeTx({ gasPrice: "0x1" }), known)).toBe("ignore");
+  });
+
+  it("agrees with isSystemTx on the known case", () => {
+    const tx = makeTx({});
+    expect(isSystemTx(tx, known)).toBe(detectSystemTx(tx, known) === "known_system");
   });
 });
 
