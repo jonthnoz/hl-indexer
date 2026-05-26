@@ -19,18 +19,30 @@ export const ENRICHMENT_TICK_MS = 1_000;
 export const ENRICHMENT_DELAY_MS = 60_000;
 export const HL_LOOKBACK_MS = 120_000;
 export const MAX_ENRICH_ATTEMPTS = 5;
+// The sweeper runs as the enqueue phase of the enrichment loop (one loop owns
+// the whole pending_hl→queue→enrich pipeline). Gate the scan to this interval
+// so it doesn't run every fast drain tick.
+export const SWEEP_INTERVAL_MS = 5_000;
 
-// Canary
-export const CANARY_INTERVAL_MS = 60_000;
-export const CANARY_SAFETY_BLOCKS = 2;
-export const CANARY_DRIFT_ERROR_AFTER = 3;
-export const CANARY_PAUSE_ON_DRIFT = false;
+// Hash verification spot-check (official RPC as canonical oracle). No loop:
+// the primary loop's next near-head live detection is the only trigger; the
+// interval constants are throttle floors between samples, not timers.
+export const HASH_VERIFY_SAMPLE_INTERVAL_MS = 600_000; // ~1 sample / 10 min when quiet
+export const HASH_VERIFY_ACTIVE_INTERVAL_MS = 30_000; // floor while a mismatch is active
+export const HASH_VERIFY_ESCALATE_AFTER_MS = 180_000; // unreconciled duration → louder PERSISTING signal
+export const HASH_VERIFY_LIVE_LAG_BLOCKS = 60; // detections within ~1 min of head are "live"; beyond = backfill (skip)
 
 // Token map
 export const TOKEN_REFRESH_MS = 3_600_000;
 
 // Rate limiting / RPC budget (archive). The bucket charges per JSON-RPC subrequest.
 export const ARCHIVE_RPS_CEILING = 25;
+// Official RPC is hard-capped at 100 req/min per IP; the verifier is its only
+// consumer (≤2 calls/sample, infrequent), so 1 rps is generous insurance.
+export const OFFICIAL_RPS_CEILING = 1;
+// Cache the official head between verifier samples so back-to-back samples
+// skip the lag head-check call.
+export const OFFICIAL_HEAD_TTL_MS = 5_000;
 
 // Per-call-type timeouts
 export const ARCHIVE_RPC_TIMEOUT_MS = 10_000;

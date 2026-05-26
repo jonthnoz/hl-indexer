@@ -48,10 +48,10 @@ export function isSystemTx(tx: RawEvmTx, knownSystemAddresses: ReadonlySet<strin
 }
 
 /**
- * Canary-only invariant: on the archive sample, every system tx should
- * carry the sentinel `r === "0x1"`. Used by the canary loop's drift
- * check; deliberately NOT part of the detection predicate (the official
- * RPC uses a different convention).
+ * Verifier-only invariant: on the archive payload every system tx should
+ * carry the sentinel `r === "0x1"`. Used by the hash-verification spot-check;
+ * deliberately NOT part of the detection predicate (the official RPC uses a
+ * different signature convention).
  */
 export function archiveSentinelOk(tx: RawEvmTx): boolean {
   return tx.r === ARCHIVE_R_SENTINEL;

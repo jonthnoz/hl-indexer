@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
-  archiveRpcCallsTotal,
+  hashVerifyTotal,
+  primaryRpcCallsTotal,
   registerEnrichmentQueueGauges,
   workerRegistry,
 } from "../../src/worker/metrics/registry.js";
@@ -11,13 +12,21 @@ afterEach(() => {
 });
 
 describe("worker metrics registry", () => {
-  it("exposes the archive RPC counter with its outcome label", async () => {
-    archiveRpcCallsTotal.inc({ outcome: "ok" });
-    archiveRpcCallsTotal.inc({ outcome: "rate_limited" });
+  it("exposes the primary RPC counter with its outcome label", async () => {
+    primaryRpcCallsTotal.inc({ outcome: "ok" });
+    primaryRpcCallsTotal.inc({ outcome: "rate_limited" });
     const text = await workerRegistry.metrics();
-    expect(text).toContain('hl_indexer_archive_rpc_calls_total{outcome="ok"');
-    expect(text).toContain('hl_indexer_archive_rpc_calls_total{outcome="rate_limited"');
+    expect(text).toContain('hl_indexer_primary_rpc_calls_total{outcome="ok"');
+    expect(text).toContain('hl_indexer_primary_rpc_calls_total{outcome="rate_limited"');
     expect(text).toContain('service="worker"');
+  });
+
+  it("exposes the hash-verify counter with its outcome label", async () => {
+    hashVerifyTotal.inc({ outcome: "ok" });
+    hashVerifyTotal.inc({ outcome: "mismatch" });
+    const text = await workerRegistry.metrics();
+    expect(text).toContain('hl_indexer_hash_verify_total{outcome="ok"');
+    expect(text).toContain('hl_indexer_hash_verify_total{outcome="mismatch"');
   });
 
   it("registers queue gauges that read live state; oldest-age omitted when empty", async () => {

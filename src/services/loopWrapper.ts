@@ -13,7 +13,7 @@ export interface LoopOptions {
   tick: () => Promise<void>;
   intervalMs: number;
   signal: AbortSignal;
-  /** Loop-specific health flush on a caught error (e.g. archiveOk=false + heartbeat). */
+  /** Loop-specific health flush on a caught error (e.g. primaryRpcOk=false + heartbeat). */
   onCaughtError?: (err: unknown) => Promise<void>;
   log?: Logger;
   /** Injectable for tests; defaults to an abort-aware timer. */

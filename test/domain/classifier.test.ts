@@ -85,7 +85,7 @@ describe("isSystemTx", () => {
     expect(isSystemTx(userTx, known)).toBe(false);
   });
 
-  it("does NOT consider r=0x1 — that's canary-side", () => {
+  it("does NOT consider r=0x1 — that's a verifier-side sentinel, not detection", () => {
     const officialConventionTx = makeTx({ r: "0x0", s: "0x0", v: "0x7d1" });
     expect(isSystemTx(officialConventionTx, known)).toBe(true);
   });

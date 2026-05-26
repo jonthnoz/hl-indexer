@@ -32,10 +32,13 @@ export interface PrimaryLoopDeps {
   upsertUnclassified: (input: UnclassifiedUpsert) => Promise<void>;
   bumpPrimary: (fields: {
     heartbeatAt: Date;
-    archiveOk: boolean;
+    primaryRpcOk: boolean;
     chainHeadBlockNumber?: number;
     chainHeadCheckedAt?: Date;
   }) => Promise<void>;
+  /** Optional, observability-only hash-verification spot-check. Fed detected
+   * blocks (fire-and-forget); never affects ingestion. */
+  verifier?: { maybeSample(block: number, txs: RawEvmTx[], lag: number): void };
   startBlock?: number;
   chainId?: number;
   log?: Logger;
@@ -58,30 +61,31 @@ export class PrimaryLoop {
   async tick(): Promise<void> {
     const head = await this.deps.archive.getBlockNumber();
     const checkedAt = new Date();
+
     const cursor = await this.deps.readCursor();
     const next = cursor === null ? Math.max(0, head - DEFAULT_BACKFILL_BLOCKS) : cursor + 1;
     const startBlock = cursor === null && this.deps.startBlock !== undefined ? this.deps.startBlock : next;
 
     if (startBlock > head) {
       // Caught up — nothing new. Still publish head + liveness.
-      await this.deps.bumpPrimary({ heartbeatAt: new Date(), archiveOk: true, chainHeadBlockNumber: head, chainHeadCheckedAt: checkedAt });
+      await this.deps.bumpPrimary({ heartbeatAt: new Date(), primaryRpcOk: true, chainHeadBlockNumber: head, chainHeadCheckedAt: checkedAt });
       return;
     }
 
     const lag = head - startBlock;
     if (lag >= BACKFILL_BATCH_THRESHOLD_BLOCKS) {
       const to = Math.min(startBlock + BACKFILL_BATCH_SIZE - 1, head);
-      await this.processBatch(startBlock, to);
+      await this.processBatch(startBlock, to, head);
     } else {
-      await this.processBlock(startBlock);
+      await this.processBlock(startBlock, head);
     }
 
-    await this.deps.bumpPrimary({ heartbeatAt: new Date(), archiveOk: true, chainHeadBlockNumber: head, chainHeadCheckedAt: checkedAt });
+    await this.deps.bumpPrimary({ heartbeatAt: new Date(), primaryRpcOk: true, chainHeadBlockNumber: head, chainHeadCheckedAt: checkedAt });
   }
 
-  private async processBlock(block: number): Promise<void> {
+  private async processBlock(block: number, head: number): Promise<void> {
     const raw = await this.deps.archive.getBlockByNumber(block, true);
-    await this.processBlockTxs(raw);
+    await this.processBlockTxs(raw, head);
     await this.deps.advanceCursor(block);
   }
 
@@ -92,19 +96,19 @@ export class PrimaryLoop {
    * propagates with the cursor left at the last good block — the next tick
    * retries from there.
    */
-  private async processBatch(from: number, to: number): Promise<void> {
+  private async processBatch(from: number, to: number, head: number): Promise<void> {
     const blocks = Array.from({ length: to - from + 1 }, (_, i) => from + i);
     const settled = await this.deps.archive.getBlocksByNumber(blocks);
     for (let i = 0; i < blocks.length; i += 1) {
       const block = blocks[i] as number;
       const result = settled[i] as PromiseSettledResult<RawBlock>;
       const raw = result.status === "fulfilled" ? result.value : await this.deps.archive.getBlockByNumber(block, true);
-      await this.processBlockTxs(raw);
+      await this.processBlockTxs(raw, head);
       await this.deps.advanceCursor(block);
     }
   }
 
-  private async processBlockTxs(raw: RawBlock): Promise<void> {
+  private async processBlockTxs(raw: RawBlock, head: number): Promise<void> {
     const blockNumber = Number(BigInt(raw.number));
     const timestamp = new Date(Number(BigInt(raw.timestamp)) * 1000);
 
@@ -116,6 +120,21 @@ export class PrimaryLoop {
       if (kind === "ignore") continue;
       systemTxs.push(tx);
       if (kind === "structural_unknown") hasStructuralUnknown = true;
+    }
+
+    // Hand detected blocks to the verification spot-check (fire-and-forget;
+    // it self-gates to near-head live blocks and never blocks ingestion).
+    // Guarded so a misbehaving/injected verifier that throws synchronously
+    // can't abort ingestion — verification is strictly best-effort.
+    if (systemTxs.length > 0 && this.deps.verifier !== undefined) {
+      try {
+        this.deps.verifier.maybeSample(blockNumber, systemTxs, head - blockNumber);
+      } catch (err) {
+        this.log.warn("verifier.maybeSample threw; ignoring (verification is best-effort)", {
+          evmBlockNumber: blockNumber,
+          err: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
 
     // A structurally-valid unknown system address may be a freshly-linked

@@ -1,5 +1,5 @@
 // Process-wide token bucket. Shared across every loop that hits the archive
-// RPC so a backfill burst can't starve the canary. `now`/`sleep` are
+// RPC so a backfill burst can't starve other consumers. `now`/`sleep` are
 // injectable for deterministic tests.
 
 export interface TokenBucketDeps {

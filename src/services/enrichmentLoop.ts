@@ -12,6 +12,7 @@ import {
   MAX_ENRICH_ATTEMPTS,
   RATE_LIMIT_MAX_WAIT_MS,
   SHUTDOWN_DRAIN_MS,
+  SWEEP_INTERVAL_MS,
 } from "../config/constants.js";
 import type { TokenLookup } from "../domain/classifier.js";
 import { findMatch, type MatchEvent, type PeerRow } from "../domain/enrichmentMatch.js";
@@ -21,6 +22,7 @@ import type { EnrichmentTarget } from "../repositories/transfers.js";
 import { interruptibleSleep } from "./loopWrapper.js";
 import type { EnrichmentQueue } from "./enrichmentQueue.js";
 import type { EnrichmentState } from "./enrichmentState.js";
+import { sweeperTick } from "./sweeper.js";
 
 export interface EnrichmentDeps {
   queue: EnrichmentQueue;
@@ -30,6 +32,8 @@ export interface EnrichmentDeps {
     userNonFundingLedgerUpdates(q: { user: string; startTime: number; endTime: number }): Promise<HlLedgerRecord[]>;
   };
   getEnrichmentTarget: (id: Types.ObjectId) => Promise<EnrichmentTarget | null>;
+  /** Sole enqueue source, folded into this loop's tick (the sweeper). */
+  findSweepablePending: (olderThan: Date) => Promise<Types.ObjectId[]>;
   findCollisionPeers: (q: {
     receiverWallet: string;
     tokenSystemAddress: string;
@@ -44,6 +48,8 @@ export interface EnrichmentDeps {
   bumpEnrichment: (f: { heartbeatAt: Date; enrichmentQueueDepth: number; oldestQueuedAgeMs: number | null }) => Promise<void>;
   log?: Logger;
   now?: () => number;
+  /** Injectable for deterministic loop tests; defaults to interruptibleSleep. */
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
 }
 
 function isHlTxHashConflict(err: unknown): boolean {
@@ -171,25 +177,51 @@ export async function processEvent(deps: EnrichmentDeps, id: Types.ObjectId): Pr
 export async function runEnrichmentLoop(deps: EnrichmentDeps, signal: AbortSignal): Promise<void> {
   const log = deps.log ?? logger;
   const now = deps.now ?? Date.now;
+  const sleep = deps.sleep ?? interruptibleSleep;
+  let lastSweepAt = Number.NEGATIVE_INFINITY;
   await bumpHeartbeat(deps); // bootstrap so the heartbeat is never undefined post-init
 
   while (!signal.aborted) {
     try {
+      // Enqueue phase (the folded sweeper). One loop now owns the whole
+      // pending_hl→queue→enrich pipeline, so a single heartbeat genuinely
+      // covers it. A *hung* sweep stalls this tick — the heartbeat stops
+      // advancing and /healthz goes stale (that's the liveness signal we want;
+      // it is intentionally NOT timeout-masked). A *throwing* sweep is caught
+      // here so the drain still proceeds and the loop stays alive.
+      if (now() - lastSweepAt >= SWEEP_INTERVAL_MS) {
+        lastSweepAt = now();
+        try {
+          await sweeperTick({ queue: deps.queue, state: deps.state, findSweepablePending: deps.findSweepablePending, now });
+        } catch (err) {
+          log.error("enrichment loop: sweep failed", { err: err instanceof Error ? err.message : String(err) });
+        }
+      }
+
       if (now() < deps.state.hlInfoNotBeforeAt) {
         await bumpHeartbeat(deps);
-        await interruptibleSleep(ENRICHMENT_TICK_MS, signal);
+        await sleep(ENRICHMENT_TICK_MS, signal);
         continue;
       }
       const id = deps.queue.dequeue();
       if (id === null) {
         await bumpHeartbeat(deps);
-        await interruptibleSleep(ENRICHMENT_TICK_MS, signal);
+        await sleep(ENRICHMENT_TICK_MS, signal);
         continue;
       }
       await processEvent(deps, id);
     } catch (err) {
       log.error("enrichment loop iteration failed", { err: err instanceof Error ? err.message : String(err) });
-      await interruptibleSleep(ENRICHMENT_TICK_MS, signal);
+      // The loop is alive and observing the failure — keep the heartbeat fresh
+      // (mirrors loopWrapper's onCaughtError). Guarded: if the health write
+      // also fails (e.g. a Mongo outage that caused the error), the heartbeat
+      // legitimately stops advancing → /healthz 503.
+      try {
+        await bumpHeartbeat(deps);
+      } catch (bumpErr) {
+        log.error("enrichment loop: heartbeat flush failed", { err: bumpErr instanceof Error ? bumpErr.message : String(bumpErr) });
+      }
+      await sleep(ENRICHMENT_TICK_MS, signal);
     }
   }
 

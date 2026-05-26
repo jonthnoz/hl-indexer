@@ -7,11 +7,12 @@ import { connectMongo, createIndexes, disconnectMongo } from "../../src/reposito
 import { TransferModel, WorkerHealthModel } from "../../src/repositories/models.js";
 import { advanceCursor, readCursor } from "../../src/repositories/cursor.js";
 import {
-  bumpCanary,
   bumpEnrichment,
+  bumpHashVerify,
   bumpPrimary,
   bumpTokenRefresh,
   readWorkerHealth,
+  resetHashVerifyEpisode,
 } from "../../src/repositories/workerHealth.js";
 import {
   countByStatus,
@@ -306,16 +307,20 @@ describe("workerHealth", () => {
   it("reconciles four concurrent loop writers into one doc", async () => {
     const now = new Date();
     await Promise.all([
-      bumpPrimary({ heartbeatAt: now, archiveOk: true, chainHeadBlockNumber: 100, chainHeadCheckedAt: now }),
+      bumpPrimary({ heartbeatAt: now, primaryRpcOk: true, chainHeadBlockNumber: 100, chainHeadCheckedAt: now }),
       bumpEnrichment({ heartbeatAt: now, enrichmentQueueDepth: 3, oldestQueuedAgeMs: 1500 }),
-      bumpCanary({
-        heartbeatAt: now,
-        officialOk: true,
-        lastCanaryStatus: "ok",
-        canaryOkCount: 5,
-        canaryDriftCount: 0,
-        canaryUnavailableCount: 1,
-        paused: false,
+      bumpHashVerify({
+        lastAttemptAt: now,
+        lastVerifyAt: now,
+        lastOutcome: "ok",
+        okCount: 5,
+        mismatchCount: 0,
+        lagCount: 1,
+        rpcErrorCount: 0,
+        consecutiveMismatches: 0,
+        active: false,
+        escalated: false,
+        firstMismatchAt: null,
       }),
       bumpTokenRefresh({ heartbeatAt: now, tokenMapRefreshedAt: now }),
     ]);
@@ -325,8 +330,9 @@ describe("workerHealth", () => {
     expect(snap?.chainHeadBlockNumber).toBe(100);
     expect(snap?.enrichmentQueueDepth).toBe(3);
     expect(snap?.oldestQueuedAgeMs).toBe(1500);
-    expect(snap?.canaryOkCount).toBe(5);
-    expect(snap?.officialOk).toBe(true);
+    expect(snap?.primaryRpcOk).toBe(true);
+    expect(snap?.hashVerifyOkCount).toBe(5);
+    expect(snap?.lastHashVerifyOutcome).toBe("ok");
     expect(snap?.tokenMapRefreshedAt).toBeInstanceOf(Date);
   });
 
@@ -335,6 +341,45 @@ describe("workerHealth", () => {
     const snap = await readWorkerHealth();
     expect(snap?.enrichmentQueueDepth).toBe(0);
     expect(snap?.oldestQueuedAgeMs).toBeNull();
+  });
+
+  it("resetHashVerifyEpisode zeroes process-lifetime state at boot, preserving only lastMismatch*", async () => {
+    const now = new Date();
+    await bumpHashVerify({
+      lastAttemptAt: now,
+      lastVerifyAt: now,
+      lastOutcome: "mismatch",
+      okCount: 2,
+      mismatchCount: 3,
+      lagCount: 0,
+      rpcErrorCount: 0,
+      consecutiveMismatches: 3,
+      active: true,
+      escalated: true,
+      firstMismatchAt: now,
+      lastMismatchAt: now,
+      lastMismatchBlock: 42,
+      lastMismatchReasons: ["hash:idx0"],
+    });
+
+    await resetHashVerifyEpisode();
+
+    const snap = await readWorkerHealth();
+    // Active episode cleared.
+    expect(snap?.hashVerifyActive).toBe(false);
+    expect(snap?.hashVerifyEscalated).toBe(false);
+    expect(snap?.firstMismatchAt).toBeNull();
+    expect(snap?.hashVerifyConsecutiveMismatches).toBe(0);
+    // Process-lifetime counts/outcome/stamps reset (so no stale-high counts or
+    // null-outcome-beside-stale-timestamp skew after restart).
+    expect(snap?.hashVerifyMismatchCount).toBe(0);
+    expect(snap?.hashVerifyOkCount).toBe(0);
+    expect(snap?.lastHashVerifyOutcome).toBeNull();
+    expect(snap?.lastHashVerifyAttemptAt).toBeUndefined();
+    expect(snap?.lastHashVerifyAt).toBeUndefined();
+    // Only the forensic record survives restart.
+    expect(snap?.lastMismatchBlock).toBe(42);
+    expect(snap?.lastMismatchReasons).toEqual(["hash:idx0"]);
   });
 
   it("returns null before the worker first writes", async () => {

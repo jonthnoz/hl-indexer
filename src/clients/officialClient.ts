@@ -1,17 +1,22 @@
-// Official RPC wrapper for the canary. Lower volume (one sample / 60s), so no
-// token bucket and no call counter — the canary surfaces outcomes via
-// lastCanaryStatus / canary* counters instead. System txs come from the
-// dedicated eth_getSystemTxsByBlockNumber method (the official RPC does NOT
-// return them inline in eth_getBlockByNumber).
+// Official RPC wrapper: the canonical verification oracle. Hard-capped at 100
+// req/min per IP, so a conservative token bucket paces it (the verifier is its
+// only consumer — low volume). System txs come from the dedicated
+// eth_getSystemTxsByBlockNumber method (the official RPC does NOT return them
+// inline in eth_getBlockByNumber). Outcome counting lives in the verifier,
+// which already knows ok/mismatch/lag/rpc_error.
 
 import { createPublicClient, http } from "viem";
 
-import { OFFICIAL_RPC_TIMEOUT_MS } from "../config/constants.js";
+import { OFFICIAL_RPC_TIMEOUT_MS, OFFICIAL_RPS_CEILING } from "../config/constants.js";
 import type { RawEvmTx } from "../domain/types.js";
 import { classifyArchiveError } from "./classify.js";
+import { TokenBucket } from "./rateLimiter.js";
 import type { RpcRequest } from "./archiveClient.js";
 
 export interface OfficialClientOptions {
+  /** Defaults to a bucket at OFFICIAL_RPS_CEILING (capacity 2: one sample's head + set). */
+  bucket?: TokenBucket;
+  /** Injectable transport for tests; defaults to a viem http client. */
   request?: RpcRequest;
 }
 
@@ -28,12 +33,15 @@ function toBlockHex(block: number): string {
 
 export class OfficialClient {
   private readonly request: RpcRequest;
+  private readonly bucket: TokenBucket;
 
   constructor(url: string, opts: OfficialClientOptions = {}) {
     this.request = opts.request ?? viemRequest(url);
+    this.bucket = opts.bucket ?? new TokenBucket(OFFICIAL_RPS_CEILING, undefined, Math.max(2, OFFICIAL_RPS_CEILING));
   }
 
   private async call<T>(method: string, params: unknown[]): Promise<T> {
+    await this.bucket.acquire(1);
     try {
       return (await this.request({ method, params })) as T;
     } catch (err) {

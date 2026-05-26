@@ -65,7 +65,42 @@ describe("PrimaryLoop.tick", () => {
     expect(deps.upsertPending).toHaveBeenCalledTimes(1);
     expect(deps.upsertPending.mock.calls[0]![0]).toMatchObject({ tokenName: "HYPE", evmBlockNumber: 1000, amountWei: 10n ** 18n });
     expect(deps.advanceCursor).toHaveBeenCalledWith(1000);
-    expect(deps.bumpPrimary.mock.calls[0]![0]).toMatchObject({ archiveOk: true, chainHeadBlockNumber: 1000 });
+    expect(deps.bumpPrimary.mock.calls[0]![0]).toMatchObject({ primaryRpcOk: true, chainHeadBlockNumber: 1000 });
+  });
+
+  it("feeds detected blocks to the verifier with lag; skips blocks with no system txs", async () => {
+    const maybeSample = vi.fn();
+    const archive = {
+      getBlockNumber: async () => 1000,
+      getBlockByNumber: async () => block(1000, [sysTx({})]),
+      getBlocksByNumber: async () => [],
+    };
+    const deps = makeDeps({ archive, tokens: fakeTokens([hypeMeta]), readCursor: async () => 999, verifier: { maybeSample } });
+    await new PrimaryLoop(deps).tick();
+    expect(maybeSample).toHaveBeenCalledTimes(1);
+    expect(maybeSample.mock.calls[0]).toEqual([1000, [expect.objectContaining({ from: HYPE_SYSTEM_ADDR })], 0]);
+
+    maybeSample.mockClear();
+    const userTx = sysTx({ type: "0x2", from: RECIPIENT, gasPrice: "0x3b9aca00" });
+    const archive2 = { getBlockNumber: async () => 1000, getBlockByNumber: async () => block(1000, [userTx]), getBlocksByNumber: async () => [] };
+    const deps2 = makeDeps({ archive: archive2, tokens: fakeTokens([hypeMeta]), readCursor: async () => 999, verifier: { maybeSample } });
+    await new PrimaryLoop(deps2).tick();
+    expect(maybeSample).not.toHaveBeenCalled();
+  });
+
+  it("does not let a throwing verifier abort ingestion", async () => {
+    const maybeSample = vi.fn(() => {
+      throw new Error("verifier boom");
+    });
+    const archive = {
+      getBlockNumber: async () => 1000,
+      getBlockByNumber: async () => block(1000, [sysTx({})]),
+      getBlocksByNumber: async () => [],
+    };
+    const deps = makeDeps({ archive, tokens: fakeTokens([hypeMeta]), readCursor: async () => 999, verifier: { maybeSample } });
+    await new PrimaryLoop(deps).tick();
+    expect(deps.upsertPending).toHaveBeenCalledTimes(1); // ingestion proceeded
+    expect(deps.advanceCursor).toHaveBeenCalledWith(1000);
   });
 
   it("batch-fetches and advances per block when lag exceeds the threshold", async () => {
@@ -154,6 +189,6 @@ describe("PrimaryLoop.tick", () => {
     await new PrimaryLoop(deps).tick();
     expect(deps.advanceCursor).not.toHaveBeenCalled();
     expect(deps.upsertPending).not.toHaveBeenCalled();
-    expect(deps.bumpPrimary.mock.calls[0]![0]).toMatchObject({ archiveOk: true, chainHeadBlockNumber: 1000 });
+    expect(deps.bumpPrimary.mock.calls[0]![0]).toMatchObject({ primaryRpcOk: true, chainHeadBlockNumber: 1000 });
   });
 });

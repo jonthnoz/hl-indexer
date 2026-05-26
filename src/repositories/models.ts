@@ -2,7 +2,7 @@
 // doesn't depend on emitDecoratorMetadata (esbuild/tsx/vitest don't emit it).
 
 import "reflect-metadata";
-import { getModelForClass, index, modelOptions, prop } from "@typegoose/typegoose";
+import { PropType, getModelForClass, index, modelOptions, prop } from "@typegoose/typegoose";
 
 import { TransferStatus, UnclassifiedReason } from "../domain/types.js";
 
@@ -112,9 +112,6 @@ export class WorkerHealth {
   enrichmentHeartbeatAt?: Date;
 
   @prop({ type: Date })
-  canaryHeartbeatAt?: Date;
-
-  @prop({ type: Date })
   tokenRefreshHeartbeatAt?: Date;
 
   @prop({ type: Number, default: 0 })
@@ -124,28 +121,61 @@ export class WorkerHealth {
   oldestQueuedAgeMs?: number;
 
   @prop({ type: Boolean, default: false })
-  archiveOk!: boolean;
+  primaryRpcOk!: boolean;
 
-  @prop({ type: Boolean, default: false })
-  officialOk!: boolean;
+  // Hash-verification spot-check. The counts + last-sample stamps + outcome are
+  // process-lifetime (reset on restart; survive reconcile). Only lastMismatch*
+  // is durable across restart (the forensic record). The active-episode group
+  // (hashVerifyActive/Escalated, firstMismatchAt, consecutiveMismatches) is the
+  // current unreconciled mismatch, cleared on reconcile and at boot via
+  // resetHashVerifyEpisode. The verifier has no loop, so there is no heartbeat —
+  // only "last sampled / verified" stamps; none of these gate /healthz liveness.
+  @prop({ type: Date })
+  lastHashVerifyAttemptAt?: Date;
+
+  @prop({ type: Date })
+  lastHashVerifyAt?: Date;
 
   @prop({ type: String })
-  lastCanaryStatus?: "ok" | "drift" | "unavailable" | "stale" | null;
+  lastHashVerifyOutcome?: "ok" | "mismatch" | "lag" | "rpc_error" | null;
 
   @prop({ type: Number, default: 0 })
-  canaryOkCount!: number;
+  hashVerifyOkCount!: number;
 
   @prop({ type: Number, default: 0 })
-  canaryDriftCount!: number;
+  hashVerifyMismatchCount!: number;
 
   @prop({ type: Number, default: 0 })
-  canaryUnavailableCount!: number;
+  hashVerifyLagCount!: number;
+
+  @prop({ type: Number, default: 0 })
+  hashVerifyRpcErrorCount!: number;
+
+  @prop({ type: Number, default: 0 })
+  hashVerifyConsecutiveMismatches!: number;
+
+  @prop({ type: Boolean, default: false })
+  hashVerifyActive!: boolean;
+
+  @prop({ type: Boolean, default: false })
+  hashVerifyEscalated!: boolean;
+
+  @prop({ type: Date })
+  firstMismatchAt?: Date | null;
+
+  @prop({ type: Date })
+  lastMismatchAt?: Date;
+
+  @prop({ type: Number })
+  lastMismatchBlock?: number;
+
+  // Explicit PropType.ARRAY: esbuild emits no decorator metadata, so typegoose
+  // can't infer the array dimension from the field type alone.
+  @prop({ type: () => String }, PropType.ARRAY)
+  lastMismatchReasons?: string[];
 
   @prop({ type: Date })
   tokenMapRefreshedAt?: Date;
-
-  @prop({ type: Boolean, default: false })
-  paused!: boolean;
 }
 
 export const TransferModel = getModelForClass(Transfer);

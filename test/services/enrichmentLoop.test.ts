@@ -6,7 +6,7 @@ import { deriveSystemAddress } from "../../src/domain/systemAddress.js";
 import { RateLimitedError, TransientRpcError, type HlLedgerRecord, type TokenMeta } from "../../src/domain/types.js";
 import { EnrichmentQueue } from "../../src/services/enrichmentQueue.js";
 import { EnrichmentState } from "../../src/services/enrichmentState.js";
-import { processEvent, type EnrichmentDeps } from "../../src/services/enrichmentLoop.js";
+import { processEvent, runEnrichmentLoop, type EnrichmentDeps } from "../../src/services/enrichmentLoop.js";
 import type { EnrichmentTarget } from "../../src/repositories/transfers.js";
 
 const SYS = deriveSystemAddress(1);
@@ -50,6 +50,7 @@ function makeDeps(over: Partial<EnrichmentDeps> = {}): EnrichmentDeps & {
     tokens,
     hlInfo: over.hlInfo ?? { userNonFundingLedgerUpdates: async () => [candidate()] },
     getEnrichmentTarget: over.getEnrichmentTarget ?? (async () => target()),
+    findSweepablePending: over.findSweepablePending ?? (async () => []),
     findCollisionPeers: over.findCollisionPeers ?? (async () => [{ evmBlockNumber: 1000, evmTransactionIndex: 0 } as never]),
     findClaimedHashes: over.findClaimedHashes ?? (async () => new Set()),
     updateStatusMatched: vi.fn(async () => {}),
@@ -196,5 +197,82 @@ describe("processEvent", () => {
     const deps = makeDeps({ queue, getEnrichmentTarget: async () => target({ _id: id }) });
     await processEvent(deps, id);
     expect(queue.enqueue(id)).toBe(true); // released → re-enqueue allowed
+  });
+});
+
+describe("runEnrichmentLoop (folded sweeper)", () => {
+  it("runs the sweep as the enqueue phase of the tick", async () => {
+    const controller = new AbortController();
+    const id = new Types.ObjectId();
+    const queue = new EnrichmentQueue();
+    const enqueueSpy = vi.spyOn(queue, "enqueue");
+    const findSweepablePending = vi.fn(async () => [id]);
+    const deps = makeDeps({
+      queue,
+      findSweepablePending,
+      getEnrichmentTarget: async () => null, // the drained id is a no-op
+      sleep: async () => {
+        controller.abort();
+      },
+    });
+    await runEnrichmentLoop(deps, controller.signal);
+    expect(findSweepablePending).toHaveBeenCalled();
+    expect(enqueueSpy).toHaveBeenCalledWith(id);
+  });
+
+  it("rate-limits the sweep to SWEEP_INTERVAL_MS across ticks", async () => {
+    const controller = new AbortController();
+    let clock = 1_700_000_000_000;
+    let ticks = 0;
+    const findSweepablePending = vi.fn(async () => []);
+    const deps = makeDeps({
+      findSweepablePending,
+      now: () => clock,
+      getEnrichmentTarget: async () => null,
+      sleep: async () => {
+        ticks += 1;
+        if (ticks >= 2) controller.abort();
+        clock += 1_000; // < SWEEP_INTERVAL_MS (5_000)
+      },
+    });
+    await runEnrichmentLoop(deps, controller.signal);
+    expect(findSweepablePending).toHaveBeenCalledTimes(1); // tick 1 swept; tick 2 within the floor
+  });
+
+  it("catches a throwing sweep, logs it, and keeps the loop alive (heartbeat bumps)", async () => {
+    const controller = new AbortController();
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const deps = makeDeps({
+      log,
+      findSweepablePending: async () => {
+        throw new Error("sweep boom");
+      },
+      sleep: async () => {
+        controller.abort();
+      },
+    });
+    await runEnrichmentLoop(deps, controller.signal);
+    expect(log.error).toHaveBeenCalled(); // sweep failure surfaced
+    expect(deps.bumpEnrichment).toHaveBeenCalled(); // loop survived → heartbeat bumped
+  });
+
+  it("bumps the heartbeat on the top-level catch path (loop alive, observing failure)", async () => {
+    const controller = new AbortController();
+    const queue = new EnrichmentQueue();
+    // Throw once (a transient failure); the spy then falls back to the real
+    // empty-queue dequeue so the shutdown drain exits cleanly.
+    vi.spyOn(queue, "dequeue").mockImplementationOnce(() => {
+      throw new Error("dequeue boom");
+    });
+    const deps = makeDeps({
+      queue,
+      findSweepablePending: async () => [],
+      sleep: async () => {
+        controller.abort();
+      },
+    });
+    await runEnrichmentLoop(deps, controller.signal);
+    // bootstrap bump + catch-path bump.
+    expect(deps.bumpEnrichment.mock.calls.length).toBeGreaterThanOrEqual(2);
   });
 });

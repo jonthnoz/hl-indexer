@@ -10,9 +10,9 @@ export const workerRegistry = new Registry();
 workerRegistry.setDefaultLabels({ service: "worker", instance: hostname() });
 collectDefaultMetrics({ register: workerRegistry });
 
-export const archiveRpcCallsTotal = new Counter({
-  name: "hl_indexer_archive_rpc_calls_total",
-  help: "Archive RPC calls by outcome.",
+export const primaryRpcCallsTotal = new Counter({
+  name: "hl_indexer_primary_rpc_calls_total",
+  help: "Primary block-scan RPC calls by outcome.",
   labelNames: ["outcome"],
   registers: [workerRegistry],
 });
@@ -24,9 +24,10 @@ export const hlLedgerLookupCallsTotal = new Counter({
   registers: [workerRegistry],
 });
 
-export const canaryDriftTotal = new Counter({
-  name: "hl_indexer_canary_drift_total",
-  help: "Canary archive-vs-official drift events.",
+export const hashVerifyTotal = new Counter({
+  name: "hl_indexer_hash_verify_total",
+  help: "Hash-verification spot-check outcomes (ok/mismatch/lag/rpc_error).",
+  labelNames: ["outcome"],
   registers: [workerRegistry],
 });
 
