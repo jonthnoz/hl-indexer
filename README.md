@@ -4,6 +4,10 @@ Indexes **HyperCore → HyperEVM `sendAsset` (spot → spot) transfers** for a s
 
 > Scope is deliberately narrow — `sendAsset` actions where both `sourceDex` and `destinationDex` are `spot`. Legacy `spotTransfer` bridges and non-spot-sourced sends are out of scope (see [Scope & limitations](#scope--limitations)).
 
+**This is the primary implementation.** It takes the requirement literally: Hyperliquid is the detection source, scoped to the configured wallets, with each `sendAsset` matched to its HyperEVM settlement.
+
+I also built a **chain-wide variant** (`git checkout chain-wide`) that recognizes bridge system transactions *structurally* on HyperEVM, capturing every wallet on the chain rather than a fixed list. It covers more, but departs from the per-wallet Hyperliquid-sourced reading and carries more to operate. Its README covers the trade-off in full.
+
 ## How it works
 
 A Core → EVM transfer is a Hyperliquid `sendAsset` whose `destination` is the token's **system address**. On HyperEVM the protocol then emits an out-of-band **system transaction**:
