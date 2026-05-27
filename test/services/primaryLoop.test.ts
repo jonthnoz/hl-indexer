@@ -21,6 +21,11 @@ function block(number: number, txs: RawEvmTx[]): RawBlock {
   return { number: `0x${number.toString(16)}`, timestamp: "0x6650a580", transactions: txs };
 }
 
+// The loop always batches (a "batch" of one is the normal near-tip case);
+// this returns the given block as a fulfilled result for every requested block.
+const okBatch = (b: RawBlock) => async (blocks: number[]): Promise<PromiseSettledResult<RawBlock>[]> =>
+  blocks.map(() => ({ status: "fulfilled", value: b }));
+
 function fakeTokens(metas: TokenMeta[]): PrimaryTokenMap & { refresh: ReturnType<typeof vi.fn> } {
   const m = new Map(metas.map((t) => [t.systemAddress.toLowerCase(), t] as const));
   return {
@@ -57,7 +62,7 @@ describe("PrimaryLoop.tick", () => {
     const archive = {
       getBlockNumber: async () => 1000,
       getBlockByNumber: async () => block(1000, [sysTx({})]),
-      getBlocksByNumber: async () => [],
+      getBlocksByNumber: okBatch(block(1000, [sysTx({})])),
     };
     const deps = makeDeps({ archive, tokens: fakeTokens([hypeMeta]), readCursor: async () => 999 });
     await new PrimaryLoop(deps).tick();
@@ -73,7 +78,7 @@ describe("PrimaryLoop.tick", () => {
     const archive = {
       getBlockNumber: async () => 1000,
       getBlockByNumber: async () => block(1000, [sysTx({})]),
-      getBlocksByNumber: async () => [],
+      getBlocksByNumber: okBatch(block(1000, [sysTx({})])),
     };
     const deps = makeDeps({ archive, tokens: fakeTokens([hypeMeta]), readCursor: async () => 999, metrics });
     await new PrimaryLoop(deps).tick();
@@ -87,7 +92,7 @@ describe("PrimaryLoop.tick", () => {
     const archive = {
       getBlockNumber: async () => 1000,
       getBlockByNumber: async () => block(1000, [sysTx({})]),
-      getBlocksByNumber: async () => [],
+      getBlocksByNumber: okBatch(block(1000, [sysTx({})])),
     };
     const deps = makeDeps({ archive, tokens: fakeTokens([hypeMeta]), readCursor: async () => 999, verifier: { maybeSample } });
     await new PrimaryLoop(deps).tick();
@@ -96,7 +101,7 @@ describe("PrimaryLoop.tick", () => {
 
     maybeSample.mockClear();
     const userTx = sysTx({ type: "0x2", from: RECIPIENT, gasPrice: "0x3b9aca00" });
-    const archive2 = { getBlockNumber: async () => 1000, getBlockByNumber: async () => block(1000, [userTx]), getBlocksByNumber: async () => [] };
+    const archive2 = { getBlockNumber: async () => 1000, getBlockByNumber: async () => block(1000, [userTx]), getBlocksByNumber: okBatch(block(1000, [userTx])) };
     const deps2 = makeDeps({ archive: archive2, tokens: fakeTokens([hypeMeta]), readCursor: async () => 999, verifier: { maybeSample } });
     await new PrimaryLoop(deps2).tick();
     expect(maybeSample).not.toHaveBeenCalled();
@@ -109,7 +114,7 @@ describe("PrimaryLoop.tick", () => {
     const archive = {
       getBlockNumber: async () => 1000,
       getBlockByNumber: async () => block(1000, [sysTx({})]),
-      getBlocksByNumber: async () => [],
+      getBlocksByNumber: okBatch(block(1000, [sysTx({})])),
     };
     const deps = makeDeps({ archive, tokens: fakeTokens([hypeMeta]), readCursor: async () => 999, verifier: { maybeSample } });
     await new PrimaryLoop(deps).tick();
@@ -117,7 +122,7 @@ describe("PrimaryLoop.tick", () => {
     expect(deps.advanceCursor).toHaveBeenCalledWith(1000);
   });
 
-  it("batch-fetches and advances per block when lag exceeds the threshold", async () => {
+  it("batch-fetches and advances per block when catching up", async () => {
     const getBlocksByNumber = vi.fn(async (blocks: number[]) =>
       blocks.map((n) => ({ status: "fulfilled", value: block(n, []) }) as PromiseSettledResult<RawBlock>),
     );
@@ -156,7 +161,7 @@ describe("PrimaryLoop.tick", () => {
     const archive = {
       getBlockNumber: async () => 1000,
       getBlockByNumber: async () => block(1000, [sysTx({}), unknownErc20, userTx]),
-      getBlocksByNumber: async () => [],
+      getBlocksByNumber: okBatch(block(1000, [sysTx({}), unknownErc20, userTx])),
     };
     const tokens = fakeTokens([hypeMeta]);
     const deps = makeDeps({ archive, tokens, readCursor: async () => 999 });
@@ -173,7 +178,7 @@ describe("PrimaryLoop.tick", () => {
     const archive = {
       getBlockNumber: async () => 1000,
       getBlockByNumber: async () => block(1000, [malformed]),
-      getBlocksByNumber: async () => [],
+      getBlocksByNumber: okBatch(block(1000, [malformed])),
     };
     const deps = makeDeps({ archive, tokens: fakeTokens([hypeMeta]), readCursor: async () => 999 });
     await new PrimaryLoop(deps).tick();
@@ -183,7 +188,7 @@ describe("PrimaryLoop.tick", () => {
 
   it("persists before advancing the cursor (crash-safe ordering)", async () => {
     const order: string[] = [];
-    const archive = { getBlockNumber: async () => 1000, getBlockByNumber: async () => block(1000, [sysTx({})]), getBlocksByNumber: async () => [] };
+    const archive = { getBlockNumber: async () => 1000, getBlockByNumber: async () => block(1000, [sysTx({})]), getBlocksByNumber: okBatch(block(1000, [sysTx({})])) };
     const deps = makeDeps({ archive, tokens: fakeTokens([hypeMeta]), readCursor: async () => 999 });
     deps.upsertPending.mockImplementation(async () => void order.push("persist"));
     deps.advanceCursor.mockImplementation(async () => {
@@ -196,7 +201,7 @@ describe("PrimaryLoop.tick", () => {
 
   it("only force-refreshes once within the cooldown window", async () => {
     const unknown = sysTx({ from: deriveSystemAddress(999), to: "0xcccccccccccccccccccccccccccccccccccccccc", value: "0x0", input: "0x", transactionIndex: "0x0" });
-    const archive = { getBlockNumber: async () => 1000, getBlockByNumber: async () => block(1000, [unknown]), getBlocksByNumber: async () => [] };
+    const archive = { getBlockNumber: async () => 1000, getBlockByNumber: async () => block(1000, [unknown]), getBlocksByNumber: okBatch(block(1000, [unknown])) };
     const tokens = fakeTokens([]);
     let clock = 100_000;
     const deps = makeDeps({ archive, tokens, readCursor: async () => 999, now: () => clock });
@@ -235,7 +240,7 @@ describe("PrimaryLoop.tick", () => {
     await loop.tick(); // cursor 900, head 1100, lag 199 → backfill
     cursor = 1098; // next 1099, lag 1 → live
     await loop.tick();
-    cursor = 990; // next 991, lag 109 — back over the batch threshold but inside hysteresis → NO re-log
+    cursor = 990; // next 991, lag 109 — over the live boundary (25) but inside the regression hysteresis (125) → NO re-log
     await loop.tick();
 
     expect(infos.map((i) => i.msg)).toEqual(["backfilling", "tailing live near head"]);

@@ -71,14 +71,20 @@ afterEach(async () => {
 });
 
 describe("indices", () => {
-  it("creates the five expected transfer indices", async () => {
+  it("creates the expected transfer indices, including the no-blocking-SORT compounds", async () => {
     const indexes = await TransferModel.collection.indexes();
     const keys = indexes.map((i) => JSON.stringify(i.key));
     expect(keys).toContain(JSON.stringify({ receiverWallet: 1, evmBlockNumber: -1, evmTransactionIndex: -1 }));
     expect(keys).toContain(JSON.stringify({ senderWallet: 1, evmBlockNumber: -1, evmTransactionIndex: -1 }));
     expect(keys).toContain(JSON.stringify({ evmBlockNumber: 1, evmTransactionIndex: 1 }));
     expect(keys).toContain(JSON.stringify({ hlTxHash: 1 }));
-    expect(keys).toContain(JSON.stringify({ status: 1, evmBlockNumber: 1, evmTransactionIndex: 1 }));
+    expect(keys).toContain(JSON.stringify({ status: 1, updatedAt: 1 }));
+    // The two compounds whose whole purpose is to keep a hot query's SORT
+    // index-served — assert their existence so a dropped decorator fails loudly.
+    expect(keys).toContain(JSON.stringify({ status: 1, unclassifiedReason: 1, evmBlockNumber: 1, evmTransactionIndex: 1 }));
+    expect(keys).toContain(
+      JSON.stringify({ receiverWallet: 1, tokenSystemAddress: 1, amountWei: 1, status: 1, evmBlockNumber: 1, evmTransactionIndex: 1, evmTimestamp: 1 }),
+    );
   });
 
   it("makes (evmBlockNumber, evmTransactionIndex) unique", async () => {
@@ -158,15 +164,38 @@ describe("updateStatusMatched clears stale enrich error", () => {
 });
 
 describe("findSweepablePending", () => {
-  it("returns at most `limit` eligible rows, oldest (block) first", async () => {
-    await upsertPending(pending(1002, 0));
+  // `olderThan` is the retry-backoff cutoff the sweeper passes; AFTER is within
+  // the window (too recent to retry), BEFORE is past it. timestamps:false
+  // bypasses the auto-bump so updatedAt is controllable.
+  const CUTOFF = new Date("2026-05-22T10:00:00Z");
+  const AFTER = new Date("2026-05-22T10:00:30Z");
+  const BEFORE = new Date("2026-05-22T09:59:00Z");
+  const setRow = (block: number, set: Record<string, unknown>) =>
+    TransferModel.updateOne({ evmBlockNumber: block }, { $set: set }, { timestamps: false });
+
+  it("makes a first attempt (enrichAttempts 0) eligible immediately, ignoring the retry window", async () => {
     await upsertPending(pending(1000, 0));
+    await setRow(1000, { updatedAt: AFTER }); // fresh — newer than the cutoff
+    expect(await findSweepablePending(CUTOFF, 10)).toHaveLength(1);
+  });
+
+  it("holds a retry (enrichAttempts > 0) until its backoff window elapses", async () => {
     await upsertPending(pending(1001, 0));
-    const future = new Date(Date.now() + 60_000); // all rows older than this
-    const ids = await findSweepablePending(future, 2);
+    await setRow(1001, { enrichAttempts: 1, updatedAt: AFTER }); // just-failed first attempt
+    expect(await findSweepablePending(CUTOFF, 10)).toHaveLength(0); // still within backoff
+    await setRow(1001, { updatedAt: BEFORE }); // aged past the window
+    expect(await findSweepablePending(CUTOFF, 10)).toHaveLength(1);
+  });
+
+  it("caps results at `limit`, oldest-updated first", async () => {
+    for (const b of [1000, 1001, 1002]) await upsertPending(pending(b, 0));
+    await setRow(1002, { enrichAttempts: 1, updatedAt: new Date("2026-05-22T09:00:00Z") }); // oldest
+    await setRow(1000, { enrichAttempts: 1, updatedAt: new Date("2026-05-22T09:30:00Z") });
+    await setRow(1001, { enrichAttempts: 1, updatedAt: new Date("2026-05-22T09:45:00Z") }); // newest
+    const ids = await findSweepablePending(CUTOFF, 2);
     expect(ids).toHaveLength(2);
     const rows = await TransferModel.find({ _id: { $in: ids } }).lean();
-    expect(rows.map((r) => r.evmBlockNumber).sort((a, b) => a - b)).toEqual([1000, 1001]);
+    expect(rows.map((r) => r.evmBlockNumber).sort((a, b) => a - b)).toEqual([1000, 1002]); // 2 oldest-updated
   });
 });
 

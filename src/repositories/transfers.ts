@@ -281,16 +281,18 @@ export async function setEnrichFailed(id: Types.ObjectId, lastEnrichError: strin
 }
 
 /**
- * `pending_hl` rows whose retry-delay window has elapsed, oldest (block,txIndex)
- * first, capped at `limit`. Bounded so a large backlog can't load an unbounded
- * id list; the sweep re-runs each interval, so the next batch follows.
+ * `pending_hl` rows eligible for an enrichment attempt: a first attempt
+ * (`enrichAttempts === 0`) is eligible immediately; a retry only once its
+ * backoff window (`olderThan`) has elapsed. Oldest-updated first, capped at
+ * `limit`. Bounded so a large backlog can't load an unbounded id list; the
+ * sweep re-runs each interval, so the next batch follows.
  */
 export async function findSweepablePending(olderThan: Date, limit: number): Promise<Types.ObjectId[]> {
   const rows = await TransferModel.find(
-    { status: Status.PendingHl, updatedAt: { $lt: olderThan } },
+    { status: Status.PendingHl, $or: [{ enrichAttempts: 0 }, { updatedAt: { $lt: olderThan } }] },
     { _id: 1 },
   )
-    .sort({ evmBlockNumber: 1, evmTransactionIndex: 1 })
+    .sort({ updatedAt: 1 })
     .limit(limit)
     .lean()
     .exec();

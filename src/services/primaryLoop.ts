@@ -6,7 +6,6 @@
 import type { ArchiveClient, RawBlock } from "../clients/archiveClient.js";
 import {
   BACKFILL_BATCH_SIZE,
-  BACKFILL_BATCH_THRESHOLD_BLOCKS,
   CHAIN_ID,
   DEFAULT_BACKFILL_BLOCKS,
   FORCED_REFRESH_COOLDOWN_MS,
@@ -61,19 +60,18 @@ export class PrimaryLoop {
   }
 
   /** Narrate indexing position on backfill↔live transitions only (the first
-   * tick logs the resolved plan); no per-block noise. Hysteresis keeps a
-   * worker hovering near the batch threshold (public-RPC latency makes lag
-   * oscillate around it) from flap-logging: once live, only a *substantial*
-   * regression re-logs "backfilling". */
+   * tick logs the resolved plan); no per-block noise. "Live" = within one batch
+   * of head; hysteresis (re-log "backfilling" only past 5 batches behind) keeps
+   * normal near-tip operation from flap-logging. */
   private logPhase(fromBlock: number, head: number): void {
     const lag = Math.max(0, head - fromBlock);
     let next: "backfill" | "live";
     if (this.phase === null) {
-      next = lag >= BACKFILL_BATCH_THRESHOLD_BLOCKS ? "backfill" : "live";
-    } else if (this.phase === "backfill" && lag < BACKFILL_BATCH_THRESHOLD_BLOCKS) {
+      next = lag >= BACKFILL_BATCH_SIZE ? "backfill" : "live";
+    } else if (this.phase === "backfill" && lag < BACKFILL_BATCH_SIZE) {
       next = "live"; // caught up
-    } else if (this.phase === "live" && lag > BACKFILL_BATCH_THRESHOLD_BLOCKS * 5) {
-      next = "backfill"; // fell substantially behind, not threshold flap
+    } else if (this.phase === "live" && lag > BACKFILL_BATCH_SIZE * 5) {
+      next = "backfill"; // fell substantially behind
     } else {
       return; // inside the hysteresis band — no change
     }
@@ -104,31 +102,19 @@ export class PrimaryLoop {
     }
 
     this.logPhase(startBlock, head);
-    const lag = head - startBlock;
-    if (lag >= BACKFILL_BATCH_THRESHOLD_BLOCKS) {
-      const to = Math.min(startBlock + BACKFILL_BATCH_SIZE - 1, head);
-      await this.processBatch(startBlock, to, head);
-    } else {
-      await this.processBlock(startBlock, head);
-    }
+    const to = Math.min(startBlock + BACKFILL_BATCH_SIZE - 1, head);
+    await this.processBatch(startBlock, to, head);
 
     await this.deps.bumpPrimary({ heartbeatAt: new Date(), primaryRpcOk: true, chainHeadBlockNumber: head, chainHeadCheckedAt: checkedAt });
     this.deps.metrics?.markSuccess();
   }
 
-  private async processBlock(block: number, head: number): Promise<void> {
-    const raw = await this.deps.archive.getBlockByNumber(block, true);
-    await this.processBlockTxs(raw, head);
-    await this.deps.advanceCursor(block);
-    this.deps.metrics?.setCursor(block);
-  }
-
   /**
-   * Batch-fetch [from..to] in one round-trip, then process + advance the
-   * cursor block-by-block in order. A block that failed in the batch falls
-   * back to an individual fetch; if that still throws, the exception
-   * propagates with the cursor left at the last good block — the next tick
-   * retries from there.
+   * Fetch [from..to] (one block, or up to a batch when catching up) in one
+   * round-trip, then process + advance the cursor block-by-block in order. A
+   * block that failed in the batch falls back to an individual fetch; if that
+   * still throws, the exception propagates with the cursor left at the last
+   * good block — the next tick retries from there.
    */
   private async processBatch(from: number, to: number, head: number): Promise<void> {
     const blocks = Array.from({ length: to - from + 1 }, (_, i) => from + i);

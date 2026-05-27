@@ -1,7 +1,7 @@
 import { Types } from "mongoose";
 import { describe, expect, it, vi } from "vitest";
 
-import { ENRICHMENT_DELAY_MS, SWEEP_BATCH_SIZE } from "../../src/config/constants.js";
+import { ENRICHMENT_RETRY_DELAY_MS, SWEEP_BATCH_SIZE } from "../../src/config/constants.js";
 import { EnrichmentQueue } from "../../src/services/enrichmentQueue.js";
 import { EnrichmentState } from "../../src/services/enrichmentState.js";
 import { sweeperTick } from "../../src/services/sweeper.js";
@@ -22,7 +22,7 @@ describe("sweeperTick", () => {
     const findSweepablePending = vi.fn(async () => []);
     const now = 1_000_000;
     await sweeperTick({ queue: new EnrichmentQueue(), state: new EnrichmentState(), findSweepablePending, now: () => now });
-    expect(findSweepablePending).toHaveBeenCalledWith(new Date(now - ENRICHMENT_DELAY_MS), SWEEP_BATCH_SIZE);
+    expect(findSweepablePending).toHaveBeenCalledWith(new Date(now - ENRICHMENT_RETRY_DELAY_MS), SWEEP_BATCH_SIZE);
   });
 
   it("skips enqueueing while HL info is rate-limited", async () => {

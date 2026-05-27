@@ -13,7 +13,10 @@ import { TransferStatus, UnclassifiedReason } from "../domain/types.js";
   { hlTxHash: 1 },
   { unique: true, partialFilterExpression: { hlTxHash: { $type: "string" } } },
 )
-@index({ status: 1, evmBlockNumber: 1, evmTransactionIndex: 1 })
+// Sweep eligibility (findSweepablePending): status + the retry branch's
+// `updatedAt` range + oldest-first sort, index-served. First attempts match on
+// `enrichAttempts: 0` (a small, fresh set) and skip the retry-delay gate.
+@index({ status: 1, updatedAt: 1 })
 // Recovery sweep (findUnknownSystemAddressRows): equality on status+reason then
 // the (block,txIndex) sort — partial so it indexes only the small unclassified
 // slice, not the matched-dominated collection, and skips the sort over the

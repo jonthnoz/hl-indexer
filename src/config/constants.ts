@@ -2,21 +2,26 @@
 // these is worth a runtime knob for this workload. Promoting any to env is
 // a one-line change if a deployment needs it.
 
-// Primary loop
-export const POLL_INTERVAL_MS = 2_000;
+// Primary loop. Poll at ~the block time so each tick keeps pace with head
+// (gentle enough to not busy-poll when caught up).
+export const POLL_INTERVAL_MS = 1_000;
 // First-run anchor when no cursor exists and START_BLOCK is unset: head − this.
 export const DEFAULT_BACKFILL_BLOCKS = 50_000;
 // Min gap between primary-loop-forced spotMeta refreshes (on structural-unknown
 // system addresses), so a backfill through since-unlinked tokens can't storm.
 export const FORCED_REFRESH_COOLDOWN_MS = 30_000;
 
-// Backfill (catch-up over a large range uses batched block fetches)
-export const BACKFILL_BATCH_THRESHOLD_BLOCKS = 100;
+// Max blocks fetched per tick. The loop always processes whatever accumulated
+// since the last tick (1–2 near the tip, up to this when catching up), so it
+// tracks head within a couple of blocks instead of flooring at a threshold.
 export const BACKFILL_BATCH_SIZE = 25;
 
 // Enrichment
 export const ENRICHMENT_TICK_MS = 1_000;
-export const ENRICHMENT_DELAY_MS = 60_000;
+// Retry backoff between enrichment attempts (not the first attempt — that's
+// immediate; see findSweepablePending). Spaces the MAX_ENRICH_ATTEMPTS retries
+// so a row whose HL record lands late still gets attempts before giving up.
+export const ENRICHMENT_RETRY_DELAY_MS = 60_000;
 export const HL_LOOKBACK_MS = 120_000;
 // Forward buffer on the lookup window: evmTimestamp is whole-second (truncated),
 // but the HL Core `time` is true ms and can land just after it — without this,
