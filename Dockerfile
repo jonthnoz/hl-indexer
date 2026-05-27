@@ -1,7 +1,10 @@
 # syntax=docker/dockerfile:1.7
 
+# Pinned by digest for reproducibility (Node 22 LTS baseline); the tag is kept
+# alongside the digest for readability — the digest is what's enforced.
+
 # ---- build stage ----
-FROM node:22-alpine AS build
+FROM node:22.11.0-alpine@sha256:b64ced2e7cd0a4816699fe308ce6e8a08ccba463c757c00c14cd372e3d2c763e AS build
 WORKDIR /app
 
 # Install deps (cached layer)
@@ -17,7 +20,7 @@ RUN npm run build
 RUN npm prune --omit=dev
 
 # ---- runtime stage ----
-FROM node:22-alpine AS runtime
+FROM node:22.11.0-alpine@sha256:b64ced2e7cd0a4816699fe308ce6e8a08ccba463c757c00c14cd372e3d2c763e AS runtime
 WORKDIR /app
 
 ARG GIT_SHA=unknown
