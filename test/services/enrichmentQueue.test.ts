@@ -30,6 +30,17 @@ describe("EnrichmentQueue", () => {
     expect(q.enqueue(a)).toBe(true); // released → can re-enqueue
   });
 
+  it("skips enqueue at capacity (skipped ids stay un-tracked, re-enqueueable after a dequeue)", () => {
+    const q = new EnrichmentQueue(2); // maxDepth = 2
+    const [a, b, c] = [id(), id(), id()];
+    expect(q.enqueue(a)).toBe(true);
+    expect(q.enqueue(b)).toBe(true);
+    expect(q.enqueue(c)).toBe(false); // full — skipped, not tracked
+    expect(q.getDepth()).toBe(2);
+    q.dequeue(); // frees a slot
+    expect(q.enqueue(c)).toBe(true); // c was never poisoned
+  });
+
   it("reports depth and oldest-enqueued-at", () => {
     const q = new EnrichmentQueue();
     expect(q.getDepth()).toBe(0);

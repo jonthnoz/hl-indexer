@@ -39,6 +39,8 @@ export interface PrimaryLoopDeps {
   /** Optional, observability-only hash-verification spot-check. Fed detected
    * blocks (fire-and-forget); never affects ingestion. */
   verifier?: { maybeSample(block: number, txs: RawEvmTx[], lag: number): void };
+  /** Optional in-process metrics sink for the cursor/head-lag/freshness gauges. */
+  metrics?: { setHead(block: number): void; setCursor(block: number): void; markSuccess(): void };
   startBlock?: number;
   chainId?: number;
   log?: Logger;
@@ -47,6 +49,7 @@ export interface PrimaryLoopDeps {
 
 export class PrimaryLoop {
   private lastForcedRefreshAt = Number.NEGATIVE_INFINITY;
+  private phase: "backfill" | "live" | null = null;
   private readonly chainId: number;
   private readonly log: Logger;
   private readonly now: () => number;
@@ -57,21 +60,50 @@ export class PrimaryLoop {
     this.now = deps.now ?? Date.now;
   }
 
+  /** Narrate indexing position on backfill↔live transitions only (the first
+   * tick logs the resolved plan); no per-block noise. Hysteresis keeps a
+   * worker hovering near the batch threshold (public-RPC latency makes lag
+   * oscillate around it) from flap-logging: once live, only a *substantial*
+   * regression re-logs "backfilling". */
+  private logPhase(fromBlock: number, head: number): void {
+    const lag = Math.max(0, head - fromBlock);
+    let next: "backfill" | "live";
+    if (this.phase === null) {
+      next = lag >= BACKFILL_BATCH_THRESHOLD_BLOCKS ? "backfill" : "live";
+    } else if (this.phase === "backfill" && lag < BACKFILL_BATCH_THRESHOLD_BLOCKS) {
+      next = "live"; // caught up
+    } else if (this.phase === "live" && lag > BACKFILL_BATCH_THRESHOLD_BLOCKS * 5) {
+      next = "backfill"; // fell substantially behind, not threshold flap
+    } else {
+      return; // inside the hysteresis band — no change
+    }
+    if (next === this.phase) return;
+    this.phase = next;
+    this.log.info(next === "backfill" ? "backfilling" : "tailing live near head", { fromBlock, head, lag });
+  }
+
   /** One iteration. Throws on RPC/Mongo failure — the loop runner flushes health + backs off. */
   async tick(): Promise<void> {
     const head = await this.deps.archive.getBlockNumber();
     const checkedAt = new Date();
+    this.deps.metrics?.setHead(head);
 
     const cursor = await this.deps.readCursor();
+    if (cursor !== null) this.deps.metrics?.setCursor(cursor);
     const next = cursor === null ? Math.max(0, head - DEFAULT_BACKFILL_BLOCKS) : cursor + 1;
     const startBlock = cursor === null && this.deps.startBlock !== undefined ? this.deps.startBlock : next;
 
     if (startBlock > head) {
-      // Caught up — nothing new. Still publish head + liveness.
+      // Caught up (or anchored at/above head) — nothing new. Still publish
+      // head + liveness. The plan log surfaces startBlock vs head so an
+      // anchor past head isn't a silent no-op.
+      this.logPhase(startBlock, head);
       await this.deps.bumpPrimary({ heartbeatAt: new Date(), primaryRpcOk: true, chainHeadBlockNumber: head, chainHeadCheckedAt: checkedAt });
+      this.deps.metrics?.markSuccess();
       return;
     }
 
+    this.logPhase(startBlock, head);
     const lag = head - startBlock;
     if (lag >= BACKFILL_BATCH_THRESHOLD_BLOCKS) {
       const to = Math.min(startBlock + BACKFILL_BATCH_SIZE - 1, head);
@@ -81,12 +113,14 @@ export class PrimaryLoop {
     }
 
     await this.deps.bumpPrimary({ heartbeatAt: new Date(), primaryRpcOk: true, chainHeadBlockNumber: head, chainHeadCheckedAt: checkedAt });
+    this.deps.metrics?.markSuccess();
   }
 
   private async processBlock(block: number, head: number): Promise<void> {
     const raw = await this.deps.archive.getBlockByNumber(block, true);
     await this.processBlockTxs(raw, head);
     await this.deps.advanceCursor(block);
+    this.deps.metrics?.setCursor(block);
   }
 
   /**
@@ -105,6 +139,7 @@ export class PrimaryLoop {
       const raw = result.status === "fulfilled" ? result.value : await this.deps.archive.getBlockByNumber(block, true);
       await this.processBlockTxs(raw, head);
       await this.deps.advanceCursor(block);
+      this.deps.metrics?.setCursor(block);
     }
   }
 
@@ -151,14 +186,29 @@ export class PrimaryLoop {
   }
 
   private async classifyAndPersist(tx: RawEvmTx, evmBlockNumber: number, evmTimestamp: Date): Promise<void> {
-    const result = classify(tx, this.deps.tokens);
-    const common = {
-      evmTxHash: tx.hash.toLowerCase(),
-      evmTxHashOfficial: recomputeOfficialHash(tx, this.chainId),
-      evmBlockNumber,
-      evmTransactionIndex: Number(BigInt(tx.transactionIndex)),
-      evmTimestamp,
-    };
+    let result: ReturnType<typeof classify>;
+    let common: { evmTxHash: string; evmTxHashOfficial: string; evmBlockNumber: number; evmTransactionIndex: number; evmTimestamp: Date };
+    try {
+      // Pure decode/derive only. A malformed hex field here is a deterministic
+      // data error — skip the tx (don't wedge the whole block on retry). The
+      // persistence below is outside the try, so transient Mongo errors still
+      // propagate and the block retries intact.
+      result = classify(tx, this.deps.tokens);
+      common = {
+        evmTxHash: tx.hash.toLowerCase(),
+        evmTxHashOfficial: recomputeOfficialHash(tx, this.chainId),
+        evmBlockNumber,
+        evmTransactionIndex: Number(BigInt(tx.transactionIndex)),
+        evmTimestamp,
+      };
+    } catch (err) {
+      this.log.warn("skipping malformed system tx", {
+        evmBlockNumber,
+        evmTxHash: tx.hash,
+        err: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
 
     if (result.kind === "pending_hl") {
       if (result.tokenContractMismatch) {

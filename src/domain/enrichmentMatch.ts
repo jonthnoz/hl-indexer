@@ -1,6 +1,13 @@
 // Backward-only HL enrichment match. Pure: the caller supplies the fetched
-// peers and candidates; we pair them by chronological position so the
-// result is independent of processing order.
+// peers + candidates; pairing by persisted position means a match doesn't
+// depend on the order events happen to be enriched in.
+//
+// The ledger is queried by the EVM receiver wallet, so an eligible bridge
+// candidate (a send/spotTransfer to a token's system address) always has
+// delta.user == receiverWallet — a self-bridge, enforced as an invariant below.
+// Pairing assumes HL `time` order matches EVM (block, txIndex) order; a time
+// tie can only be content-identical records, so it's broken on hash (any
+// pairing is equivalent — just deterministic).
 
 import { toWei } from "./decimals.js";
 import type { HlLedgerRecord } from "./types.js";
@@ -16,7 +23,7 @@ export interface MatchEvent {
 
 /**
  * Peers are other Transfer rows with the same `(receiverWallet,
- * tokenSystemAddress, amountWei)` inside the 2-min HL lookback window,
+ * tokenSystemAddress, amountWei)` inside the same lookback+lookahead window,
  * already sorted by `(evmBlockNumber, evmTransactionIndex)` ASC. The
  * caller's query includes both `pending_hl` and `enrich_failed` rows —
  * `enrich_failed` peers occupy real chronological slots even though
@@ -57,12 +64,16 @@ function isCandidateEligible(
   evmDecimals: number,
   claimedHashes: ReadonlySet<string>,
 ): boolean {
-  if (!ACCEPTED_DELTA_TYPES.has(candidate.delta.type)) return false;
-  if (candidate.delta.destination.toLowerCase() !== event.tokenSystemAddress) return false;
-  if (candidate.delta.token !== event.tokenName) return false;
+  const { type, user, destination, token, amount } = candidate.delta;
+  if (!ACCEPTED_DELTA_TYPES.has(type)) return false;
+  // A bridge-shaped delta carries all four; non-transfer action types in the
+  // window omit them — treat a missing field as ineligible (not a crash).
+  if (user === undefined || destination === undefined || token === undefined || amount === undefined) return false;
+  if (destination.toLowerCase() !== event.tokenSystemAddress) return false;
+  if (token !== event.tokenName) return false;
   if (claimedHashes.has(candidate.hash)) return false;
   // bigint equality at protocol scale — the load-bearing comparison.
-  return toWei(candidate.delta.amount, evmDecimals) === event.amountWei;
+  return toWei(amount, evmDecimals) === event.amountWei;
 }
 
 /**
@@ -92,11 +103,22 @@ export function findMatch(input: {
   const eligible = candidates
     .filter((c) => isCandidateEligible(c, event, evmDecimals, claimedHashes))
     .slice()
-    .sort((a, b) => a.time - b.time);
+    // (time, then hash): a time tie can only be records identical on every
+    // matched field, so any pairing is equivalent — the hash tiebreak just
+    // makes the assignment deterministic.
+    .sort((a, b) => a.time - b.time || a.hash.localeCompare(b.hash));
 
   // More pending peers than eligible candidates — defer and retry.
   if (peers.length > eligible.length) {
     return { kind: "partial_hl", reason: "candidate_shortfall" };
+  }
+
+  // Self-bridge invariant: delta.user must == receiverWallet (we query by
+  // receiver) — a mismatch is an out-of-scope HL row.
+  for (const c of eligible) {
+    if (c.delta.user !== event.receiverWallet) {
+      return { kind: "unexpected_peer_state", reason: "eligible candidate delta.user != queried receiver" };
+    }
   }
 
   const thisKey = `${event.evmBlockNumber}:${event.evmTransactionIndex}`;
@@ -125,6 +147,6 @@ export function findMatch(input: {
     };
   }
 
-  const senderWallet = hlRecord.delta.user.toLowerCase();
-  return { kind: "matched", hlRecord, senderWallet };
+  // delta.user === receiverWallet by the invariant above (a self-bridge).
+  return { kind: "matched", hlRecord, senderWallet: event.receiverWallet };
 }

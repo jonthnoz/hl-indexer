@@ -90,9 +90,8 @@ export class ArchiveClient {
   }
 
   /**
-   * Batch-fetch a contiguous range. viem coalesces the concurrent requests
-   * into one HTTP round-trip (a latency win — fewer round-trips), but the
-   * rate budget still charges one token per subrequest.
+   * Batch-fetch a contiguous range. viem coalesces the requests into one HTTP
+   * round-trip, but the rate budget still charges one token per subrequest.
    */
   async getBlocksByNumber(blocks: number[]): Promise<PromiseSettledResult<RawBlock>[]> {
     if (blocks.length === 0) return [];

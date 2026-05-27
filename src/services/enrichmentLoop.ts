@@ -8,6 +8,7 @@ import type { Types } from "mongoose";
 import {
   ENRICHMENT_TICK_MS,
   HL_INFO_RATE_LIMIT_DEFAULT_MS,
+  HL_LOOKAHEAD_MS,
   HL_LOOKBACK_MS,
   MAX_ENRICH_ATTEMPTS,
   RATE_LIMIT_MAX_WAIT_MS,
@@ -33,7 +34,7 @@ export interface EnrichmentDeps {
   };
   getEnrichmentTarget: (id: Types.ObjectId) => Promise<EnrichmentTarget | null>;
   /** Sole enqueue source, folded into this loop's tick (the sweeper). */
-  findSweepablePending: (olderThan: Date) => Promise<Types.ObjectId[]>;
+  findSweepablePending: (olderThan: Date, limit: number) => Promise<Types.ObjectId[]>;
   findCollisionPeers: (q: {
     receiverWallet: string;
     tokenSystemAddress: string;
@@ -46,6 +47,9 @@ export interface EnrichmentDeps {
   incEnrichAttempts: (id: Types.ObjectId, lastEnrichError: string) => Promise<void>;
   setEnrichFailed: (id: Types.ObjectId, lastEnrichError: string) => Promise<void>;
   bumpEnrichment: (f: { heartbeatAt: Date; enrichmentQueueDepth: number; oldestQueuedAgeMs: number | null }) => Promise<void>;
+  /** Throughput counters, incremented after the repo transition succeeds. */
+  incMatched?: () => void;
+  incEnrichFailed?: () => void;
   log?: Logger;
   now?: () => number;
   /** Injectable for deterministic loop tests; defaults to interruptibleSleep. */
@@ -77,6 +81,7 @@ async function bumpHeartbeat(deps: EnrichmentDeps): Promise<void> {
 async function recordFailure(deps: EnrichmentDeps, row: EnrichmentTarget, message: string): Promise<void> {
   if (row.enrichAttempts + 1 >= MAX_ENRICH_ATTEMPTS) {
     await deps.setEnrichFailed(row._id, message);
+    deps.incEnrichFailed?.();
   } else {
     await deps.incEnrichAttempts(row._id, message);
   }
@@ -94,6 +99,7 @@ export async function processEvent(deps: EnrichmentDeps, id: Types.ObjectId): Pr
       // heal — go terminal immediately.
       log.warn("pending_hl invariant violated: missing decoded fields", { id: String(id) });
       await deps.setEnrichFailed(row._id, "pending_hl invariant violated: missing decoded fields");
+      deps.incEnrichFailed?.();
       return;
     }
     const meta = deps.tokens.get(row.tokenSystemAddress);
@@ -102,8 +108,11 @@ export async function processEvent(deps: EnrichmentDeps, id: Types.ObjectId): Pr
       return;
     }
 
-    const endTime = row.evmTimestamp.getTime();
-    const startTime = endTime - HL_LOOKBACK_MS;
+    // Upper bound carries a forward buffer: evmTimestamp is second-truncated, so
+    // the Core ledger event can be timestamped a few ms after it (see HL_LOOKAHEAD_MS).
+    const evmMs = row.evmTimestamp.getTime();
+    const startTime = evmMs - HL_LOOKBACK_MS;
+    const endTime = evmMs + HL_LOOKAHEAD_MS;
 
     let candidates: HlLedgerRecord[];
     try {
@@ -145,13 +154,7 @@ export async function processEvent(deps: EnrichmentDeps, id: Types.ObjectId): Pr
           hlTimestamp: new Date(outcome.hlRecord.time),
           senderWallet: outcome.senderWallet,
         });
-        if (outcome.senderWallet !== row.receiverWallet) {
-          log.warn("hl/evm wallet divergence — protocol shape change?", {
-            evmTxHash: row.evmTxHash,
-            senderWallet: outcome.senderWallet,
-            receiverWallet: row.receiverWallet,
-          });
-        }
+        deps.incMatched?.();
       } catch (err) {
         if (isHlTxHashConflict(err)) {
           // Another row claimed this candidate. Leave pending_hl with no slot

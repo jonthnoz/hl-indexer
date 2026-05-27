@@ -3,6 +3,7 @@
 // pending_hl (it carries a decoded transfer) or, if its input was never a
 // transfer, becomes the terminal unknown_selector.
 
+import { SWEEP_BATCH_SIZE } from "../config/constants.js";
 import { formatWei } from "../domain/decimals.js";
 import type { TokenLookup } from "../domain/classifier.js";
 import { logger, type Logger } from "../logger.js";
@@ -21,7 +22,7 @@ export async function recoverUnknownSystemAddresses(
   tokens: TokenLookup,
   log: Logger = logger,
 ): Promise<RecoveryStats> {
-  const rows = await findUnknownSystemAddressRows();
+  const rows = await findUnknownSystemAddressRows(SWEEP_BATCH_SIZE);
   const stats: RecoveryStats = { promoted: 0, reclassified: 0 };
 
   for (const row of rows) {

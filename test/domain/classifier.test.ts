@@ -122,6 +122,15 @@ describe("detectSystemTx", () => {
     expect(detectSystemTx(makeTx({ gasPrice: "0x1" }), known)).toBe("ignore");
   });
 
+  it("returns ignore for a structurally-invalid from prefix even with valid gates", () => {
+    // Not system addresses: the structural regex requires a 0x20-prefix or the
+    // exact 0x2222…2222 HYPE literal. A 0x21… or near-miss 0x2222…2221 must NOT
+    // enter the cache-miss/refresh path — loosening the regex would spam spotMeta
+    // refreshes on arbitrary traffic.
+    expect(detectSystemTx(makeTx({ from: "0x2100000000000000000000000000000000000001" }), known)).toBe("ignore");
+    expect(detectSystemTx(makeTx({ from: "0x2222222222222222222222222222222222222221" }), known)).toBe("ignore");
+  });
+
   it("agrees with isSystemTx on the known case", () => {
     const tx = makeTx({});
     expect(isSystemTx(tx, known)).toBe(detectSystemTx(tx, known) === "known_system");
@@ -154,6 +163,17 @@ describe("decodeErc20Transfer", () => {
     expect(decodeErc20Transfer("0xa9059cbb")).toBeNull();
     expect(decodeErc20Transfer("0xa9059cbb" + "0".repeat(100))).toBeNull();
   });
+
+  it("returns null for a non-hex amount (malformed → unclassified, not a throw)", () => {
+    const input = `0xa9059cbb${RECIPIENT.slice(2).padStart(64, "0")}${"z".repeat(64)}`;
+    expect(decodeErc20Transfer(input)).toBeNull();
+  });
+
+  it("decodes a full-width 32-byte amount without truncation", () => {
+    const amount = 0x423ea81d9107580000n;
+    const input = `0xa9059cbb${RECIPIENT.slice(2).padStart(64, "0")}${amount.toString(16).padStart(64, "0")}`;
+    expect(decodeErc20Transfer(input)).toEqual({ to: RECIPIENT, amount });
+  });
 });
 
 describe("classify — HYPE branch", () => {
@@ -176,6 +196,16 @@ describe("classify — HYPE branch", () => {
       tokenEvmContract: null,
       tokenContractMismatch: false,
       evmDecimals: 18,
+    });
+  });
+
+  it("classifies a HYPE tx with null `to` as unknown_selector (no recipient to credit)", () => {
+    const tx = makeTx({ from: HYPE_SYSTEM_ADDR, to: null, value: "0xde0b6b3a7640000", input: "0x" });
+    expect(classify(tx, tokens)).toMatchObject({
+      kind: "unclassified",
+      reason: "unknown_selector",
+      tokenSystemAddress: HYPE_SYSTEM_ADDR,
+      rawInput: "0x",
     });
   });
 });
@@ -218,6 +248,25 @@ describe("classify — ERC20 branch", () => {
       tokenSystemAddress: PURR_ADDR,
     });
   });
+
+  it("does NOT mint a bridge for a coreReceiveWithData (0x6ddde35e) system call", () => {
+    // A known-token system tx carrying a non-transfer selector — here the real
+    // HyperCore coreReceiveWithData — is NOT a Core→EVM bridge mint. It must stay
+    // unknown_selector and never be force-decoded into receiverWallet/amountWei.
+    // The bridge selector is EXACTLY 0xa9059cbb; widening it would fabricate
+    // phantom bridges from system calls that merely look transfer-shaped.
+    const input = `0x6ddde35e${RECIPIENT.slice(2).padStart(64, "0")}${(1n).toString(16).padStart(64, "0")}`;
+    const result = classify(makeTx({ input }), tokens);
+    expect(result).toMatchObject({ kind: "unclassified", reason: "unknown_selector", tokenSystemAddress: PURR_ADDR });
+    expect("receiverWallet" in result).toBe(false);
+    expect("amountWei" in result).toBe(false);
+  });
+
+  it("classifies a malformed (non-hex) amount as unclassified rather than throwing", () => {
+    const input = `0xa9059cbb${RECIPIENT.slice(2).padStart(64, "0")}${"z".repeat(64)}`;
+    expect(() => classify(makeTx({ input }), tokens)).not.toThrow();
+    expect(classify(makeTx({ input }), tokens)).toMatchObject({ kind: "unclassified", reason: "unknown_selector" });
+  });
 });
 
 describe("classify — cache-miss branch", () => {
@@ -245,6 +294,16 @@ describe("classify — cache-miss branch", () => {
       reason: "unknown_system_address",
       tokenSystemAddress: PURR_ADDR,
       rawInput: "0xdeadbeef",
+    });
+  });
+
+  it("keeps an unknown-system-address tx with empty input as unknown_system_address (never dropped)", () => {
+    const tx = makeTx({ from: deriveSystemAddress(999), to: null, value: "0x0", input: "0x" });
+    expect(classify(tx, emptyTokens)).toMatchObject({
+      kind: "unclassified",
+      reason: "unknown_system_address",
+      tokenSystemAddress: deriveSystemAddress(999),
+      rawInput: "0x",
     });
   });
 });

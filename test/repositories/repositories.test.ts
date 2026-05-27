@@ -18,6 +18,8 @@ import {
   countByStatus,
   findClaimedHashes,
   findCollisionPeers,
+  findSweepablePending,
+  findTransferByHash,
   findUnknownSystemAddressRows,
   incEnrichAttempts,
   promoteToPending,
@@ -155,6 +157,38 @@ describe("updateStatusMatched clears stale enrich error", () => {
   });
 });
 
+describe("findSweepablePending", () => {
+  it("returns at most `limit` eligible rows, oldest (block) first", async () => {
+    await upsertPending(pending(1002, 0));
+    await upsertPending(pending(1000, 0));
+    await upsertPending(pending(1001, 0));
+    const future = new Date(Date.now() + 60_000); // all rows older than this
+    const ids = await findSweepablePending(future, 2);
+    expect(ids).toHaveLength(2);
+    const rows = await TransferModel.find({ _id: { $in: ids } }).lean();
+    expect(rows.map((r) => r.evmBlockNumber).sort((a, b) => a - b)).toEqual([1000, 1001]);
+  });
+});
+
+describe("hash normalization on match", () => {
+  it("lowercases hlTxHash + senderWallet so lowercased lookup/dedup align", async () => {
+    await upsertPending(pending(1000, 0));
+    const row = await TransferModel.findOne({}).lean();
+    await updateStatusMatched(row!._id, {
+      hlTxHash: "0xABCDEF0123456789",
+      hlTimestamp: TS,
+      senderWallet: "0xAbCdEf0000000000000000000000000000000001",
+    });
+    const stored = await TransferModel.findOne({ _id: row!._id }).lean();
+    expect(stored?.hlTxHash).toBe("0xabcdef0123456789");
+    expect(stored?.senderWallet).toBe("0xabcdef0000000000000000000000000000000001");
+    // findTransferByHash lowercases its input, so a mixed-case query still resolves.
+    expect(await findTransferByHash("0xABCDEF0123456789")).not.toBeNull();
+    // Candidates are lowercased at HL ingress; the lowercased stored hash matches.
+    expect([...(await findClaimedHashes(["0xabcdef0123456789"]))]).toEqual(["0xabcdef0123456789"]);
+  });
+});
+
 describe("partial-unique hlTxHash", () => {
   it("rejects a second matched row claiming the same HL hash", async () => {
     await upsertPending(pending(1000, 0));
@@ -231,7 +265,7 @@ describe("unclassified recovery", () => {
       tokenSystemAddress: SYS,
       rawInput: "0xfeedface",
     });
-    const rows = await findUnknownSystemAddressRows();
+    const rows = await findUnknownSystemAddressRows(1000);
     expect(rows).toHaveLength(1);
     expect(rows[0]?.evmBlockNumber).toBe(1000);
     // rawInput-only row: no decoded fields — can't be promoted to pending_hl by address resolution alone.
@@ -253,12 +287,30 @@ describe("unclassified recovery", () => {
       amountWei: 1000n,
       tokenEvmContract: "0x9b498c3c8a0b8cd8ba1d9851d40d186f1872b44e",
     });
-    const rows = await findUnknownSystemAddressRows();
+    const rows = await findUnknownSystemAddressRows(1000);
     const row = rows[0];
     expect(row?.receiverWallet).toBe(WALLET);
     expect(row?.amountWei).toBe("1000"); // string, not bigint — the caller parses
     expect(row?.tokenEvmContract).toBe("0x9b498c3c8a0b8cd8ba1d9851d40d186f1872b44e");
     expect(row?.rawInput).toBeUndefined();
+  });
+
+  it("findUnknownSystemAddressRows caps the batch at limit, oldest first", async () => {
+    for (let i = 0; i < 3; i += 1) {
+      await upsertUnclassified({
+        evmTxHash: `0xlim${i}`,
+        evmTxHashOfficial: `0xolim${i}`,
+        evmBlockNumber: 2000 + i,
+        evmTransactionIndex: 0,
+        evmTimestamp: TS,
+        reason: UnclassifiedReason.UnknownSystemAddress,
+        tokenSystemAddress: SYS,
+        rawInput: "0xdeadbeef",
+      });
+    }
+    const rows = await findUnknownSystemAddressRows(2);
+    expect(rows).toHaveLength(2);
+    expect(rows.map((r) => r.evmBlockNumber)).toEqual([2000, 2001]); // oldest (block,txIndex) first
   });
 
   it("promoteToPending flips status atomically and is a no-op on the second call", async () => {

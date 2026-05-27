@@ -44,7 +44,7 @@ export function formatWei(wei: bigint, decimals: number): string {
     throw new Error(`invalid decimals: ${decimals}`);
   }
   const bn = new BigNumber(wei.toString()).shiftedBy(-decimals);
-  // toFixed without arg keeps all significant digits; .replace trims trailing
-  // zeros after the decimal point but leaves whole numbers alone.
+  // toFixed() keeps all significant digits; the two replaces strip trailing
+  // fractional zeros, then a dangling '.' (e.g. "1.000000" → "1").
   return bn.toFixed().replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
 }

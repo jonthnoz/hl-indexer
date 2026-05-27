@@ -5,6 +5,8 @@
 
 import type { Types } from "mongoose";
 
+import { ENRICHMENT_QUEUE_MAX_DEPTH } from "../config/constants.js";
+
 interface Entry {
   id: Types.ObjectId;
   enqueuedAt: Date;
@@ -15,8 +17,15 @@ export class EnrichmentQueue {
   /** ids queued or currently in flight (dequeued, not yet released). */
   private tracked = new Set<string>();
 
-  /** Returns false if the id is already queued/in-flight (deduped). */
+  constructor(private readonly maxDepth: number = ENRICHMENT_QUEUE_MAX_DEPTH) {}
+
+  /**
+   * Returns false if the id is already queued/in-flight (deduped) or the queue
+   * is at capacity (skipped — the row stays pending_hl and is re-offered by the
+   * next sweep). Caps on resident depth, not the in-flight set.
+   */
   enqueue(id: Types.ObjectId): boolean {
+    if (this.items.length >= this.maxDepth) return false;
     const key = id.toString();
     if (this.tracked.has(key)) return false;
     this.tracked.add(key);

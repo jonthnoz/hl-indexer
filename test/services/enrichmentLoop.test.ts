@@ -1,6 +1,7 @@
 import { Types } from "mongoose";
 import { describe, expect, it, vi } from "vitest";
 
+import { HL_LOOKAHEAD_MS, HL_LOOKBACK_MS } from "../../src/config/constants.js";
 import type { TokenLookup } from "../../src/domain/classifier.js";
 import { deriveSystemAddress } from "../../src/domain/systemAddress.js";
 import { RateLimitedError, TransientRpcError, type HlLedgerRecord, type TokenMeta } from "../../src/domain/types.js";
@@ -42,6 +43,8 @@ function makeDeps(over: Partial<EnrichmentDeps> = {}): EnrichmentDeps & {
   incEnrichAttempts: ReturnType<typeof vi.fn>;
   setEnrichFailed: ReturnType<typeof vi.fn>;
   bumpEnrichment: ReturnType<typeof vi.fn>;
+  incMatched: ReturnType<typeof vi.fn>;
+  incEnrichFailed: ReturnType<typeof vi.fn>;
 } {
   const queue = over.queue ?? new EnrichmentQueue();
   return {
@@ -57,6 +60,8 @@ function makeDeps(over: Partial<EnrichmentDeps> = {}): EnrichmentDeps & {
     incEnrichAttempts: vi.fn(async () => {}),
     setEnrichFailed: vi.fn(async () => {}),
     bumpEnrichment: vi.fn(async () => {}),
+    incMatched: vi.fn(),
+    incEnrichFailed: vi.fn(),
     log: { info: () => {}, warn: () => {}, error: () => {} },
     now: over.now ?? (() => 1_700_000_000_000),
     ...over,
@@ -71,7 +76,21 @@ describe("processEvent", () => {
     await processEvent(deps, id);
     expect(deps.updateStatusMatched).toHaveBeenCalledTimes(1);
     expect(deps.updateStatusMatched.mock.calls[0]![1]).toMatchObject({ hlTxHash: "0xhl1", senderWallet: WALLET });
+    expect(deps.incMatched).toHaveBeenCalledTimes(1);
     expect(deps.bumpEnrichment).toHaveBeenCalled();
+  });
+
+  it("queries the HL + peer windows with a forward lookahead on endTime (Core can be timestamped just past the second-truncated evmTimestamp)", async () => {
+    let hlQ: { startTime: number; endTime: number } | null = null;
+    let peerEnd: number | null = null;
+    const deps = makeDeps({
+      hlInfo: { userNonFundingLedgerUpdates: async (q) => { hlQ = q; return [candidate()]; } },
+      findCollisionPeers: async (q) => { peerEnd = q.endTime.getTime(); return [{ evmBlockNumber: 1000, evmTransactionIndex: 0 } as never]; },
+    });
+    await processEvent(deps, new Types.ObjectId());
+    expect(hlQ!.startTime).toBe(TS.getTime() - HL_LOOKBACK_MS);
+    expect(hlQ!.endTime).toBe(TS.getTime() + HL_LOOKAHEAD_MS);
+    expect(peerEnd).toBe(TS.getTime() + HL_LOOKAHEAD_MS);
   });
 
   it("consumes a retry slot on no-match (partial)", async () => {
@@ -100,6 +119,7 @@ describe("processEvent", () => {
     });
     await processEvent(deps, id);
     expect(deps.setEnrichFailed).toHaveBeenCalledTimes(1);
+    expect(deps.incEnrichFailed).toHaveBeenCalledTimes(1);
     expect(deps.incEnrichAttempts).not.toHaveBeenCalled();
   });
 

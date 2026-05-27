@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { HlInfoClient, type FetchFn } from "../../src/clients/hlInfoClient.js";
 import type { OutcomeCounter } from "../../src/clients/archiveClient.js";
+import type { TokenBucket } from "../../src/clients/rateLimiter.js";
 import { HYPE_SYSTEM_ADDR, deriveSystemAddress } from "../../src/domain/systemAddress.js";
 import { RateLimitedError, TransientRpcError } from "../../src/domain/types.js";
 
@@ -70,6 +71,52 @@ describe("HlInfoClient.userNonFundingLedgerUpdates", () => {
     ).rejects.toBeInstanceOf(TransientRpcError);
     expect(ledgerCounter.calls).toEqual([{ outcome: "error" }]);
   });
+
+  it("rejects a non-decimal amount at ingress (controlled error, not a downstream toWei throw)", async () => {
+    const bad = { ...LEDGER_RECORD, delta: { ...LEDGER_RECORD.delta, amount: "1,5x" } };
+    const { client, ledgerCounter } = make(async () => jsonResponse([bad]));
+    await expect(
+      client.userNonFundingLedgerUpdates({ user: "0xabc", startTime: 0, endTime: 1 }),
+    ).rejects.toBeInstanceOf(TransientRpcError);
+    expect(ledgerCounter.calls).toEqual([{ outcome: "error" }]);
+  });
+
+  it("tolerates a window mixing transfer + non-transfer deltas (other types omit transfer fields)", async () => {
+    const deposit = { hash: "0xdep", time: 1_700_000_000_000, delta: { type: "deposit", usdc: "5.0" } };
+    const { client, ledgerCounter } = make(async () => jsonResponse([deposit, LEDGER_RECORD]));
+    const rows = await client.userNonFundingLedgerUpdates({ user: "0xabc", startTime: 0, endTime: 2 });
+    expect(rows).toHaveLength(2); // both kept; the matcher filters bridge-ness downstream
+    expect(rows[0]?.delta.type).toBe("deposit");
+    expect(rows[0]?.delta.user).toBeUndefined();
+    expect(ledgerCounter.calls).toEqual([{ outcome: "ok" }]);
+  });
+
+  it("rejects a non-integer time at ingress (would corrupt hlTimestamp / the tie guard)", async () => {
+    const bad = { ...LEDGER_RECORD, time: 1.5 };
+    const { client, ledgerCounter } = make(async () => jsonResponse([bad]));
+    await expect(
+      client.userNonFundingLedgerUpdates({ user: "0xabc", startTime: 0, endTime: 1 }),
+    ).rejects.toBeInstanceOf(TransientRpcError);
+    expect(ledgerCounter.calls).toEqual([{ outcome: "error" }]);
+  });
+});
+
+describe("HlInfoClient rate limiting", () => {
+  it("acquires from the shared bucket before every HL call (ledger + spotMeta)", async () => {
+    const acquire = vi.fn(async () => {});
+    const fetchFn: FetchFn = async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { type: string };
+      return jsonResponse(body.type === "spotMeta" ? { tokens: [] } : []);
+    };
+    const client = new HlInfoClient("http://unused/info", {
+      ledgerCounter: fakeCounter(),
+      fetchFn,
+      bucket: { acquire } as unknown as TokenBucket,
+    });
+    await client.userNonFundingLedgerUpdates({ user: "0xabc", startTime: 0, endTime: 1 });
+    await client.spotMeta();
+    expect(acquire).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("HlInfoClient.spotMeta", () => {
@@ -78,7 +125,7 @@ describe("HlInfoClient.spotMeta", () => {
       jsonResponse({
         tokens: [
           { name: "HYPE", index: 150, weiDecimals: 8, evmContract: null },
-          { name: "PURR", index: 1, weiDecimals: 5, evmContract: { address: "0x9B49C4", evm_extra_wei_decimals: 13 } },
+          { name: "PURR", index: 1, weiDecimals: 5, evmContract: { address: "0x9B49C40000000000000000000000000000000001", evm_extra_wei_decimals: 13 } },
           { name: "UNLINKED", index: 7, weiDecimals: 6, evmContract: null },
         ],
       }),
@@ -95,13 +142,20 @@ describe("HlInfoClient.spotMeta", () => {
     const purr = tokens.find((t) => t.name === "PURR")!;
     expect(purr.systemAddress).toBe(deriveSystemAddress(1));
     expect(purr.evmDecimals).toBe(18); // 5 + 13
-    expect(purr.evmContract).toBe("0x9b49c4"); // lowercased
+    expect(purr.evmContract).toBe("0x9b49c40000000000000000000000000000000001"); // lowercased
 
     expect(tokens.find((t) => t.name === "UNLINKED")).toBeUndefined();
   });
 
   it("throws TransientRpcError on a malformed payload", async () => {
     const { client } = make(async () => jsonResponse({ wrong: true }));
+    await expect(client.spotMeta()).rejects.toBeInstanceOf(TransientRpcError);
+  });
+
+  it("rejects a malformed evmContract address before it enters the token map", async () => {
+    const { client } = make(async () =>
+      jsonResponse({ tokens: [{ name: "PURR", index: 1, weiDecimals: 5, evmContract: { address: "0xnothex", evm_extra_wei_decimals: 13 } }] }),
+    );
     await expect(client.spotMeta()).rejects.toBeInstanceOf(TransientRpcError);
   });
 });

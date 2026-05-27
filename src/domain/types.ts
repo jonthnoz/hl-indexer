@@ -43,14 +43,20 @@ export interface HlLedgerRecord {
   readonly delta: {
     /** `"send"` (current) or `"spotTransfer"` (legacy); both are accepted. */
     readonly type: string;
+    /**
+     * The next four are present only on transfer-shaped deltas. Other action
+     * types co-occur in a wallet's window (deposit, accountClassTransfer, …)
+     * with a different delta shape, so they're optional — the matcher's
+     * eligibility filter is what decides bridge-ness.
+     */
     /** Wallet that owns the HL-side action. Becomes `senderWallet` on the matched row. */
-    readonly user: string;
+    readonly user?: string;
     /** Bridge destination — must equal the token's system address for a Core→EVM bridge. */
-    readonly destination: string;
+    readonly destination?: string;
     /** Token symbol (e.g. `"PURR"`). */
-    readonly token: string;
+    readonly token?: string;
     /** Human-readable decimal string (e.g. `"1222.0"`). */
-    readonly amount: string;
+    readonly amount?: string;
   };
 }
 

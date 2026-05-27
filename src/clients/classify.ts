@@ -1,6 +1,5 @@
-// Pure classification of RPC / HTTP failures into the domain error union.
-// Kept free of viem/fetch specifics: inspects duck-typed properties along
-// the error's cause chain so it's trivially testable with plain objects.
+// Pure classification of RPC / HTTP failures into the domain error union;
+// duck-types over the error cause chain (no viem/fetch specifics).
 
 import { RATE_LIMIT_MAX_WAIT_MS } from "../config/constants.js";
 import { RateLimitedError, TransientRpcError } from "../domain/types.js";

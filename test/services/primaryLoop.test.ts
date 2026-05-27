@@ -68,6 +68,20 @@ describe("PrimaryLoop.tick", () => {
     expect(deps.bumpPrimary.mock.calls[0]![0]).toMatchObject({ primaryRpcOk: true, chainHeadBlockNumber: 1000 });
   });
 
+  it("updates the metrics sink (head, cursor, markSuccess) on a forward block", async () => {
+    const metrics = { setHead: vi.fn(), setCursor: vi.fn(), markSuccess: vi.fn() };
+    const archive = {
+      getBlockNumber: async () => 1000,
+      getBlockByNumber: async () => block(1000, [sysTx({})]),
+      getBlocksByNumber: async () => [],
+    };
+    const deps = makeDeps({ archive, tokens: fakeTokens([hypeMeta]), readCursor: async () => 999, metrics });
+    await new PrimaryLoop(deps).tick();
+    expect(metrics.setHead).toHaveBeenCalledWith(1000);
+    expect(metrics.setCursor).toHaveBeenCalledWith(1000);
+    expect(metrics.markSuccess).toHaveBeenCalled();
+  });
+
   it("feeds detected blocks to the verifier with lag; skips blocks with no system txs", async () => {
     const maybeSample = vi.fn();
     const archive = {
@@ -154,6 +168,19 @@ describe("PrimaryLoop.tick", () => {
     expect(tokens.refresh).toHaveBeenCalledTimes(1); // forced once for the structural-unknown
   });
 
+  it("skips a malformed system tx without wedging the block (cursor still advances)", async () => {
+    const malformed = sysTx({ value: "0xZZ" }); // non-hex value → classify/common throws, caught + skipped
+    const archive = {
+      getBlockNumber: async () => 1000,
+      getBlockByNumber: async () => block(1000, [malformed]),
+      getBlocksByNumber: async () => [],
+    };
+    const deps = makeDeps({ archive, tokens: fakeTokens([hypeMeta]), readCursor: async () => 999 });
+    await new PrimaryLoop(deps).tick();
+    expect(deps.upsertPending).not.toHaveBeenCalled();
+    expect(deps.advanceCursor).toHaveBeenCalledWith(1000); // deterministic data error didn't wedge the loop
+  });
+
   it("persists before advancing the cursor (crash-safe ordering)", async () => {
     const order: string[] = [];
     const archive = { getBlockNumber: async () => 1000, getBlockByNumber: async () => block(1000, [sysTx({})]), getBlocksByNumber: async () => [] };
@@ -190,5 +217,28 @@ describe("PrimaryLoop.tick", () => {
     expect(deps.advanceCursor).not.toHaveBeenCalled();
     expect(deps.upsertPending).not.toHaveBeenCalled();
     expect(deps.bumpPrimary.mock.calls[0]![0]).toMatchObject({ primaryRpcOk: true, chainHeadBlockNumber: 1000 });
+  });
+
+  it("logs a phase line on the first tick and on backfill→live, but not per-block", async () => {
+    const infos: { msg: string; meta: unknown }[] = [];
+    const log = { info: (msg: string, meta: unknown) => infos.push({ msg, meta }), warn: () => {}, error: () => {} };
+    let cursor: number | null = 900;
+    const archive = {
+      getBlockNumber: async () => 1100,
+      getBlockByNumber: async (n: number) => block(n, []),
+      getBlocksByNumber: async (blocks: number[]) => blocks.map((n) => ({ status: "fulfilled" as const, value: block(n, []) })),
+    };
+    const deps = makeDeps({ archive, tokens: fakeTokens([hypeMeta]), readCursor: async () => cursor, log });
+    deps.advanceCursor.mockImplementation(async (b: number) => void (cursor = b));
+    const loop = new PrimaryLoop(deps);
+
+    await loop.tick(); // cursor 900, head 1100, lag 199 → backfill
+    cursor = 1098; // next 1099, lag 1 → live
+    await loop.tick();
+    cursor = 990; // next 991, lag 109 — back over the batch threshold but inside hysteresis → NO re-log
+    await loop.tick();
+
+    expect(infos.map((i) => i.msg)).toEqual(["backfilling", "tailing live near head"]);
+    expect(infos[0]!.meta).toMatchObject({ head: 1100 });
   });
 });

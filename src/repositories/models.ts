@@ -14,6 +14,26 @@ import { TransferStatus, UnclassifiedReason } from "../domain/types.js";
   { unique: true, partialFilterExpression: { hlTxHash: { $type: "string" } } },
 )
 @index({ status: 1, evmBlockNumber: 1, evmTransactionIndex: 1 })
+// Recovery sweep (findUnknownSystemAddressRows): equality on status+reason then
+// the (block,txIndex) sort — partial so it indexes only the small unclassified
+// slice, not the matched-dominated collection, and skips the sort over the
+// permanently-accumulating unknown_selector rows.
+@index(
+  { status: 1, unclassifiedReason: 1, evmBlockNumber: 1, evmTransactionIndex: 1 },
+  { partialFilterExpression: { status: TransferStatus.Unclassified } },
+)
+// Collision-peer lookup (findCollisionPeers): receiver+token+amount equality,
+// then status ($in active set), then the (block,txIndex) sort + evmTimestamp
+// range — keeps the sort index-served on a hot receiver wallet.
+@index({
+  receiverWallet: 1,
+  tokenSystemAddress: 1,
+  amountWei: 1,
+  status: 1,
+  evmBlockNumber: 1,
+  evmTransactionIndex: 1,
+  evmTimestamp: 1,
+})
 @modelOptions({ schemaOptions: { collection: "transfers", timestamps: true } })
 export class Transfer {
   @prop({ type: String, required: true, index: true })

@@ -18,11 +18,23 @@ export const BACKFILL_BATCH_SIZE = 25;
 export const ENRICHMENT_TICK_MS = 1_000;
 export const ENRICHMENT_DELAY_MS = 60_000;
 export const HL_LOOKBACK_MS = 120_000;
+// Forward buffer on the lookup window: evmTimestamp is whole-second (truncated),
+// but the HL Core `time` is true ms and can land just after it — without this,
+// the backward-only window misses those records.
+export const HL_LOOKAHEAD_MS = 5_000;
 export const MAX_ENRICH_ATTEMPTS = 5;
 // The sweeper runs as the enqueue phase of the enrichment loop (one loop owns
 // the whole pending_hl→queue→enrich pipeline). Gate the scan to this interval
 // so it doesn't run every fast drain tick.
 export const SWEEP_INTERVAL_MS = 5_000;
+// Cap pending rows enqueued per sweep so a large backfill / post-HL-pause
+// backlog can't load an unbounded id list. Re-running each interval + FIFO
+// dedup + (block,txIndex) ordering make a bounded batch a sliding window.
+export const SWEEP_BATCH_SIZE = 1_000;
+// Hard ceiling on resident enrichment-FIFO depth (enqueue skips when full;
+// skipped rows stay pending_hl and are re-offered next sweep). Headroom above
+// SWEEP_BATCH_SIZE so one full sweep never trips it.
+export const ENRICHMENT_QUEUE_MAX_DEPTH = 2_000;
 
 // Hash verification spot-check (official RPC as canonical oracle). No loop:
 // the primary loop's next near-head live detection is the only trigger; the
@@ -40,6 +52,10 @@ export const ARCHIVE_RPS_CEILING = 25;
 // Official RPC is hard-capped at 100 req/min per IP; the verifier is its only
 // consumer (≤2 calls/sample, infrequent), so 1 rps is generous insurance.
 export const OFFICIAL_RPS_CEILING = 1;
+// HL /info is weight-limited (~1200 weight/min/IP, ~20 weight per call ≈ 60
+// req/min ≈ 1 rps). One shared bucket paces all HL callers (enrichment plus
+// concurrent spotMeta refreshes); the reactive 429 pause is the Retry-After backstop.
+export const HL_INFO_RPS_CEILING = 1;
 // Cache the official head between verifier samples so back-to-back samples
 // skip the lag head-check call.
 export const OFFICIAL_HEAD_TTL_MS = 5_000;

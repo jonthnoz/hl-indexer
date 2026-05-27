@@ -109,15 +109,10 @@ export function bumpHashVerify(fields: {
 }
 
 /**
- * One-time boot clear so the Mongo snapshot matches the verifier's fresh
- * in-process zero state. Hash-verify counts are process-lifetime and reset on
- * restart (like the `hl_indexer_hash_verify_total` prom counter) — zeroing them
- * here closes the stale-high window before the first sample (the verifier's
- * `$set` would clobber Mongo's prior totals on the first sample anyway). The
- * "last sampled / verified" timestamps are `$unset` (truthfully absent until
- * this process samples) so `/healthz` can't show a null outcome beside a stale
- * `lastHashVerifyAt`. Only the `lastMismatch*` forensic record survives restart
- * — the one hash-verify signal with a durable read pattern.
+ * One-time boot clear: zero the process-lifetime hash-verify counts and unset
+ * the last-sample stamps so `/healthz` doesn't read stale-high before this
+ * process's first sample. Keeps the `lastMismatch*` forensic record (the one
+ * hash-verify signal with a durable, cross-restart read pattern).
  */
 export async function resetHashVerifyEpisode(): Promise<void> {
   await WorkerHealthModel.updateOne(

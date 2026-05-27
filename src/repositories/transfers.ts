@@ -1,11 +1,11 @@
 // Typed access to the `transfers` collection. The only module that touches
 // the Transfer model directly.
 
-import type { Types } from "mongoose";
+import type { QueryFilter, Types } from "mongoose";
 
 import type { TransferStatus, UnclassifiedReason } from "../domain/types.js";
 import { TransferStatus as Status, UnclassifiedReason as Reason } from "../domain/types.js";
-import { TransferModel } from "./models.js";
+import { TransferModel, type Transfer } from "./models.js";
 
 /** EVM-side metadata common to every persisted row. */
 interface EvmIdentity {
@@ -174,13 +174,21 @@ export interface UnknownSystemAddressRow extends PeerRow {
   rawInput?: string;
 }
 
-/** `unknown_system_address` rows awaiting reclassification, oldest first. */
-export async function findUnknownSystemAddressRows(): Promise<UnknownSystemAddressRow[]> {
+/**
+ * `unknown_system_address` rows awaiting reclassification, oldest first,
+ * capped at `limit`. Bounded so the chain-wide backlog (which can sit behind
+ * the permanently-accumulating `unknown_selector` population) can't load an
+ * unbounded full-document list; recovery re-runs each refresh, so the next
+ * batch follows. Served by the `{status, unclassifiedReason, block, txIndex}`
+ * partial index (sort is index-ordered, no blocking SORT).
+ */
+export async function findUnknownSystemAddressRows(limit: number): Promise<UnknownSystemAddressRow[]> {
   const rows = await TransferModel.find({
     status: Status.Unclassified,
     unclassifiedReason: Reason.UnknownSystemAddress,
   })
     .sort({ evmBlockNumber: 1, evmTransactionIndex: 1 })
+    .limit(limit)
     .lean()
     .exec();
   return rows.map((r) => ({
@@ -246,12 +254,11 @@ export async function updateStatusMatched(
     {
       $set: {
         status: Status.Matched,
-        hlTxHash: match.hlTxHash,
+        hlTxHash: match.hlTxHash.toLowerCase(),
         hlTimestamp: match.hlTimestamp,
-        senderWallet: match.senderWallet,
+        senderWallet: match.senderWallet.toLowerCase(),
       },
-      // Clear any stale error from a prior failed attempt; enrichAttempts
-      // stays as a diagnostic counter.
+      // Clear the stale error; keep enrichAttempts as a diagnostic.
       $unset: { lastEnrichError: "" },
     },
   );
@@ -273,13 +280,18 @@ export async function setEnrichFailed(id: Types.ObjectId, lastEnrichError: strin
   );
 }
 
-/** `pending_hl` rows whose retry-delay window has elapsed, in (block, txIndex) order. */
-export async function findSweepablePending(olderThan: Date): Promise<Types.ObjectId[]> {
+/**
+ * `pending_hl` rows whose retry-delay window has elapsed, oldest (block,txIndex)
+ * first, capped at `limit`. Bounded so a large backlog can't load an unbounded
+ * id list; the sweep re-runs each interval, so the next batch follows.
+ */
+export async function findSweepablePending(olderThan: Date, limit: number): Promise<Types.ObjectId[]> {
   const rows = await TransferModel.find(
     { status: Status.PendingHl, updatedAt: { $lt: olderThan } },
     { _id: 1 },
   )
     .sort({ evmBlockNumber: 1, evmTransactionIndex: 1 })
+    .limit(limit)
     .lean()
     .exec();
   return rows.map((r) => r._id);
@@ -320,4 +332,85 @@ export async function getEnrichmentTarget(id: Types.ObjectId): Promise<Enrichmen
 
 export async function countByStatus(status: TransferStatus): Promise<number> {
   return TransferModel.countDocuments({ status }).exec();
+}
+
+// ---- API read queries ----
+
+/** Public transfer projection for the REST API (internal bookkeeping omitted). */
+export interface TransferView {
+  evmTxHash: string;
+  evmTxHashOfficial: string | null;
+  evmBlockNumber: number;
+  evmTransactionIndex: number;
+  evmTimestamp: Date;
+  senderWallet: string | null;
+  receiverWallet: string | null;
+  tokenName: string | null;
+  tokenSystemAddress: string;
+  amountWei: string | null;
+  amountFormatted: string | null;
+  hlTxHash: string | null;
+  hlTimestamp: Date | null;
+  status: TransferStatus;
+}
+
+function toView(r: Transfer): TransferView {
+  return {
+    evmTxHash: r.evmTxHash,
+    evmTxHashOfficial: r.evmTxHashOfficial ?? null,
+    evmBlockNumber: r.evmBlockNumber,
+    evmTransactionIndex: r.evmTransactionIndex,
+    evmTimestamp: r.evmTimestamp,
+    senderWallet: r.senderWallet ?? null,
+    receiverWallet: r.receiverWallet ?? null,
+    tokenName: r.tokenName ?? null,
+    tokenSystemAddress: r.tokenSystemAddress,
+    amountWei: r.amountWei ?? null,
+    amountFormatted: r.amountFormatted ?? null,
+    hlTxHash: r.hlTxHash ?? null,
+    hlTimestamp: r.hlTimestamp ?? null,
+    status: r.status,
+  };
+}
+
+/**
+ * Transfers where the wallet is sender or receiver, newest first, tuple-paginated.
+ * `before` is the previous page's smallest (block, txIndex); the query returns
+ * strictly-older tuples (block < b, or same block with a smaller txIndex), so
+ * the boundary row and everything newer are excluded.
+ */
+export async function findTransfersByUser(q: {
+  address: string;
+  limit: number;
+  before?: { block: number; txIndex: number };
+}): Promise<TransferView[]> {
+  const clauses: QueryFilter<Transfer>[] = [{ $or: [{ senderWallet: q.address }, { receiverWallet: q.address }] }];
+  if (q.before) {
+    clauses.push({
+      $or: [
+        { evmBlockNumber: { $lt: q.before.block } },
+        { evmBlockNumber: q.before.block, evmTransactionIndex: { $lt: q.before.txIndex } },
+      ],
+    });
+  }
+  const rows = await TransferModel.find(clauses.length === 1 ? clauses[0]! : { $and: clauses })
+    .sort({ evmBlockNumber: -1, evmTransactionIndex: -1 })
+    .limit(q.limit)
+    .lean()
+    .exec();
+  return rows.map(toView);
+}
+
+/** Resolve a row by HL hash or either EVM-convention hash. Null if none match. */
+export async function findTransferByHash(hash: string): Promise<TransferView | null> {
+  const h = hash.toLowerCase();
+  const row = await TransferModel.findOne({ $or: [{ hlTxHash: h }, { evmTxHash: h }, { evmTxHashOfficial: h }] })
+    .lean()
+    .exec();
+  return row ? toView(row) : null;
+}
+
+/** Count of transfers touching a wallet (sender or receiver) — watchlist demo aid. */
+export async function countTransfersForUser(user: string): Promise<number> {
+  return TransferModel.countDocuments({ $or: [{ senderWallet: user }, { receiverWallet: user }] }).exec();
 }

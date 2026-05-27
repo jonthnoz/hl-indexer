@@ -68,6 +68,7 @@ export function decodeErc20Transfer(input: string): { to: string; amount: bigint
   const addressHex = `0x${body.slice(24, 64)}`.toLowerCase();
   const amountHex = `0x${body.slice(64, 128)}`;
   if (!/^0x[0-9a-f]{40}$/.test(addressHex)) return null;
+  if (!/^0x[0-9a-f]{64}$/i.test(amountHex)) return null; // non-hex amount → unclassified, not a throw
   return { to: addressHex, amount: BigInt(amountHex) };
 }
 
@@ -81,9 +82,6 @@ export function decodeErc20Transfer(input: string): { to: string; amount: bigint
  * `unknown_system_address` reason — the caller's predicate uses the
  * known set, so reaching this function with an unknown address means
  * the caller is asking for the recovery-path treatment.
- *
- * `chainId` is only needed to recompute the official-RPC hash (callers
- * who want that should call `recomputeOfficialHash` separately).
  */
 export function classify(tx: RawEvmTx, tokens: TokenLookup): ClassifyResult {
   const from = tx.from.toLowerCase();

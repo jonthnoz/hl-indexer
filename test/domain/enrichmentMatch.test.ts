@@ -89,6 +89,36 @@ describe("findMatch — eligibility filtering", () => {
     expect(result.kind).toBe("partial_hl");
   });
 
+  it("tolerates a co-occurring non-transfer delta with missing fields and still matches the bridge", () => {
+    const event = makeEvent({});
+    const peers: PeerRow[] = [{ evmBlockNumber: 1000, evmTransactionIndex: 0 }];
+    // A real window mixes shapes: a deposit-style delta carries only `type`
+    // (no user/destination/token/amount). It must be ignored, not crash the match.
+    const nonTransfer = { hash: "0xdep", time: 1_699_999_999_000, delta: { type: "deposit" } } as unknown as HlLedgerRecord;
+    const bridge = makeCandidate({ hash: "0xhlA", time: 1_700_000_000_000 });
+    const result = findMatch({
+      event,
+      peers,
+      candidates: [nonTransfer, bridge],
+      claimedHashes: noClaimed,
+      evmDecimals: 18,
+    });
+    expect(result.kind).toBe("matched");
+    if (result.kind === "matched") expect(result.hlRecord.hash).toBe("0xhlA");
+  });
+
+  it("rejects a co-occurring accountClassTransfer (a real non-bridge ledger neighbor)", () => {
+    const event = makeEvent({});
+    const peers: PeerRow[] = [{ evmBlockNumber: 1000, evmTransactionIndex: 0 }];
+    const candidates: HlLedgerRecord[] = [
+      makeCandidate({ delta: { ...makeCandidate({}).delta, type: "accountClassTransfer" } }),
+    ];
+    // Not in ACCEPTED_DELTA_TYPES — must stay excluded so widening that set regresses loudly.
+    expect(
+      findMatch({ event, peers, candidates, claimedHashes: noClaimed, evmDecimals: 18 }).kind,
+    ).toBe("partial_hl");
+  });
+
   it("rejects candidates whose destination ≠ event.tokenSystemAddress", () => {
     const event = makeEvent({});
     const peers: PeerRow[] = [{ evmBlockNumber: 1000, evmTransactionIndex: 0 }];
@@ -231,5 +261,58 @@ describe("findMatch — defer & defensive paths", () => {
       evmDecimals: 18,
     });
     expect(result.kind).toBe("unexpected_peer_state");
+  });
+
+  it("matches a time tie deterministically by hash (the records are content-identical)", () => {
+    const peers: PeerRow[] = [
+      { evmBlockNumber: 1000, evmTransactionIndex: 0 },
+      { evmBlockNumber: 1001, evmTransactionIndex: 0 },
+    ];
+    const candidates: HlLedgerRecord[] = [
+      makeCandidate({ hash: "0xhlA", time: 200 }),
+      makeCandidate({ hash: "0xhlB", time: 200 }),
+    ];
+    // (time, hash) sort → [A, B]; this event is peer index 1 → eligible[1] = B.
+    const result = findMatch({
+      event: makeEvent({ evmBlockNumber: 1001 }),
+      peers,
+      candidates,
+      claimedHashes: noClaimed,
+      evmDecimals: 18,
+    });
+    expect(result.kind).toBe("matched");
+    if (result.kind === "matched") expect(result.hlRecord.hash).toBe("0xhlB");
+  });
+
+  it("flags an eligible candidate whose delta.user != the queried receiver (out-of-scope HL row)", () => {
+    // We query the ledger BY receiverWallet, so a bridge row here always has
+    // delta.user == receiverWallet. A mismatch means HL returned an out-of-scope
+    // row — an invariant breach, not a benign 'divergence' to accept.
+    const base = makeCandidate({}).delta;
+    const peers: PeerRow[] = [{ evmBlockNumber: 1000, evmTransactionIndex: 0 }];
+    const candidates: HlLedgerRecord[] = [
+      makeCandidate({ delta: { ...base, user: "0x1111111111111111111111111111111111111111" } }),
+    ];
+    const result = findMatch({
+      event: makeEvent({}),
+      peers,
+      candidates,
+      claimedHashes: noClaimed,
+      evmDecimals: 18,
+    });
+    expect(result.kind).toBe("unexpected_peer_state");
+    if (result.kind === "unexpected_peer_state") expect(result.reason).toContain("delta.user");
+  });
+
+  it("matches a self-bridge with senderWallet == receiverWallet", () => {
+    const result = findMatch({
+      event: makeEvent({}),
+      peers: [{ evmBlockNumber: 1000, evmTransactionIndex: 0 }],
+      candidates: [makeCandidate({})],
+      claimedHashes: noClaimed,
+      evmDecimals: 18,
+    });
+    expect(result.kind).toBe("matched");
+    if (result.kind === "matched") expect(result.senderWallet).toBe(WALLET);
   });
 });
