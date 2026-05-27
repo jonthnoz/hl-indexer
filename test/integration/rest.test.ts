@@ -14,7 +14,7 @@ import { saveCursor } from '../../src/persistence/cursorRepository.js';
 
 const WALLET = '0x30d83d444e230f652e2c62cb5697c8dad503987b';
 const OTHER = '0x4f0a01badaa24f762cee620883f16c4460c06be0';
-const logger = { error: vi.fn() };
+const logger = { error: vi.fn(), info: vi.fn() };
 const app = () => createApp({ wallets: [WALLET, OTHER], logger });
 
 const transfer = (over: Partial<NewTransferInput> = {}): NewTransferInput => ({
@@ -44,6 +44,7 @@ afterAll(stopMemMongo);
 afterEach(async () => {
   await clearCollections();
   logger.error.mockClear();
+  logger.info.mockClear();
 });
 
 describe('REST API', () => {
@@ -140,6 +141,29 @@ describe('REST API', () => {
     const res = await request(app()).get(`/transfers?wallet=${WALLET}&limit=0`);
     expect(res.status).toBe(200);
     expect(res.body.transfers).toHaveLength(1); // clamped to 1, not "all"
+  });
+
+  it('returns a JSON 404 for an unmatched route (not an HTML default)', async () => {
+    const res = await request(app()).get('/no-such-route');
+    expect(res.status).toBe(404);
+    expect(res.headers['content-type']).toMatch(/application\/json/);
+    expect(res.body.error).toBe('not found');
+  });
+
+  it('sets hardening headers and hides the framework banner', async () => {
+    const res = await request(app()).get('/health');
+    expect(res.headers['x-content-type-options']).toBe('nosniff');
+    expect(res.headers['x-frame-options']).toBe('DENY');
+    expect(res.headers['referrer-policy']).toBe('no-referrer');
+    expect(res.headers['x-powered-by']).toBeUndefined();
+  });
+
+  it('emits a structured access log once per response', async () => {
+    await request(app()).get('/health');
+    expect(logger.info).toHaveBeenCalledWith(
+      'request',
+      expect.objectContaining({ method: 'GET', path: '/health', status: 200 }),
+    );
   });
 
   it('does not leak Mongo internals (_id/__v) on either transfer endpoint', async () => {

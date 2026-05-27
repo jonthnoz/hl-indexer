@@ -95,6 +95,8 @@ relying on reactive 429 backoff. A `Retry-After` header is honored if a 429 carr
 - `GET /transfers?wallet=0x..&limit=&skip=` — a wallet's transfers, newest first. Pagination is offset-based (`skip`); since Mongo's `skip(n)` scans `n` rows server-side, very deep pages cost O(n) — fine at this traffic, but a cursor (`_id`-keyset) page would be the scale-up.
 - `GET /transfers/:hash` — one transfer by **either** its Hyperliquid hash or its (canonical) EVM hash; `404` if unknown.
 
+All responses are JSON — including a catch-all `404` for unmatched routes and a generic `500` that never leaks internals (full detail is logged server-side). Responses carry basic hardening headers (`nosniff`, `X-Frame-Options`, no `X-Powered-By`), each request emits a structured access log, async handler rejections are funnelled to one error middleware, and the server tunes keep-alive/headers timeouts and **shuts down gracefully** on `SIGTERM` (drains in-flight, 10s force-exit fallback).
+
 Each stored transfer includes: `hlTxHash`, `evmTxHash` (+ `evmOfficialTxHash`, `evmHashSource`), `status`, `wallet`/`sender`/`receiver`, `hlToken`/`hlTokenIndex`/`evmContract`/`isNative`, `amount`/`amountWei`, block info, `ambiguousMatch`, and timestamps.
 
 ## Restartability

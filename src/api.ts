@@ -20,6 +20,10 @@ async function main(): Promise<void> {
   const server = app.listen(config.port, () => {
     logger.info('api listening', { port: config.port });
   });
+  // Keep-alive must outlive a typical ~60s load-balancer idle timeout, and headers must
+  // outlive keep-alive, to avoid connection races that surface as 502s at the proxy.
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
 
   let shuttingDown = false;
   const shutdown = (signal: string): void => {
