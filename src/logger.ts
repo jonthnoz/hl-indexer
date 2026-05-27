@@ -1,8 +1,9 @@
-// Winston JSON logger, level from LOG_LEVEL (default info). The minimal
-// Logger interface lets services depend on a narrow surface and tests
-// inject a recorder.
+// Winston JSON logger. Constructs at a fixed "info" base so an invalid
+// LOG_LEVEL can't break logging before loadEnv() reports it; entrypoints call
+// configureLogger() with the validated level. `winstonLogger` is exported so a
+// process can attach its log-events metrics transport at boot.
 
-import { createLogger, format, transports } from "winston";
+import { createLogger, format, transports, type Logger as WinstonLogger } from "winston";
 
 export interface Logger {
   info(message: string, meta?: Record<string, unknown>): void;
@@ -10,8 +11,15 @@ export interface Logger {
   error(message: string, meta?: Record<string, unknown>): void;
 }
 
-export const logger: Logger = createLogger({
-  level: process.env.LOG_LEVEL ?? "info",
+export const winstonLogger: WinstonLogger = createLogger({
+  level: "info",
   format: format.combine(format.timestamp(), format.json()),
   transports: [new transports.Console()],
 });
+
+export const logger: Logger = winstonLogger;
+
+/** Apply the validated log level; called by entrypoints after loadEnv(). */
+export function configureLogger(level: string): void {
+  winstonLogger.level = level;
+}
