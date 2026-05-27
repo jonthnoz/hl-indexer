@@ -276,6 +276,32 @@ describe("runEnrichmentLoop (folded sweeper)", () => {
     expect(deps.bumpEnrichment).toHaveBeenCalled(); // loop survived → heartbeat bumped
   });
 
+  it("drains a queued id after abort: processes it and releases it", async () => {
+    const controller = new AbortController();
+    controller.abort(); // already aborted → main loop skipped, straight to the drain
+    const id = new Types.ObjectId();
+    const queue = new EnrichmentQueue();
+    queue.enqueue(id);
+    const deps = makeDeps({ queue });
+    await runEnrichmentLoop(deps, controller.signal);
+    expect(deps.updateStatusMatched).toHaveBeenCalledTimes(1); // the queued id was drained + matched
+    expect(queue.getDepth()).toBe(0); // released
+  });
+
+  it("drain respects the rate-limit gate: leaves the id queued while paused", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const id = new Types.ObjectId();
+    const queue = new EnrichmentQueue();
+    queue.enqueue(id);
+    const state = new EnrichmentState();
+    state.hlInfoNotBeforeAt = 1_700_000_000_001; // > the fixed now → drain pauses
+    const deps = makeDeps({ queue, state });
+    await runEnrichmentLoop(deps, controller.signal);
+    expect(deps.updateStatusMatched).not.toHaveBeenCalled();
+    expect(queue.getDepth()).toBe(1); // not drained while paused
+  });
+
   it("bumps the heartbeat on the top-level catch path (loop alive, observing failure)", async () => {
     const controller = new AbortController();
     const queue = new EnrichmentQueue();

@@ -54,6 +54,9 @@ export class ArchiveClient {
   private async rawCall<T>(method: string, params: unknown[]): Promise<T> {
     try {
       const result = await this.request({ method, params });
+      // null (e.g. a block a lagging pool node doesn't have yet) → classify as
+      // transient, not a raw TypeError downstream.
+      if (result === null || result === undefined) throw new Error(`${method} returned null`);
       this.counter.inc({ outcome: "ok" });
       return result as T;
     } catch (err) {

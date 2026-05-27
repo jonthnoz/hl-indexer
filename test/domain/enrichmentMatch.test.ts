@@ -214,15 +214,20 @@ describe("findMatch — collision groups", () => {
   });
 
   it("sorts candidates by time, not insertion order", () => {
-    const peers: PeerRow[] = [{ evmBlockNumber: 1000, evmTransactionIndex: 0 }];
-    // Candidate insertion order is C, A, B — sorted output should be A, B, C.
+    const peers: PeerRow[] = [
+      { evmBlockNumber: 1000, evmTransactionIndex: 0 },
+      { evmBlockNumber: 1001, evmTransactionIndex: 0 },
+      { evmBlockNumber: 1002, evmTransactionIndex: 0 },
+    ];
+    // Candidate insertion order is C, A, B — sorted output should be A, B, C, so
+    // the earliest peer (block 1000) maps to the earliest-by-time candidate.
     const candidates: HlLedgerRecord[] = [
       makeCandidate({ hash: "0xhlC", time: 300 }),
       makeCandidate({ hash: "0xhlA", time: 100 }),
       makeCandidate({ hash: "0xhlB", time: 200 }),
     ];
     const result = findMatch({
-      event: makeEvent({}),
+      event: makeEvent({ evmBlockNumber: 1000 }),
       peers,
       candidates,
       claimedHashes: noClaimed,
@@ -248,6 +253,27 @@ describe("findMatch — defer & defensive paths", () => {
       evmDecimals: 18,
     });
     expect(result.kind).toBe("partial_hl");
+  });
+
+  it("defers (peer_shortfall) when an un-indexed candidate outnumbers the peers, rather than mis-attributing", () => {
+    // Boundary collision: a same-key bridge exists on the HL side (0xOLD, earlier
+    // time) whose EVM tx is NOT a peer — a pre-START_BLOCK bridge, or a later one
+    // still ahead of the scan cursor. The lone indexed peer must NOT collapse onto
+    // eligible[0] (0xOLD); ordinal pairing isn't trustworthy, so defer.
+    const peers: PeerRow[] = [{ evmBlockNumber: 1000, evmTransactionIndex: 0 }];
+    const candidates: HlLedgerRecord[] = [
+      makeCandidate({ hash: "0xOLD", time: 100 }),
+      makeCandidate({ hash: "0xNEW", time: 200 }),
+    ];
+    const result = findMatch({
+      event: makeEvent({ evmBlockNumber: 1000 }),
+      peers,
+      candidates,
+      claimedHashes: noClaimed,
+      evmDecimals: 18,
+    });
+    expect(result.kind).toBe("partial_hl");
+    if (result.kind === "partial_hl") expect(result.reason).toBe("peer_shortfall");
   });
 
   it("returns unexpected_peer_state when the event isn't in peers", () => {

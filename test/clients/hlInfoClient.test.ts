@@ -152,6 +152,16 @@ describe("HlInfoClient.spotMeta", () => {
     await expect(client.spotMeta()).rejects.toBeInstanceOf(TransientRpcError);
   });
 
+  it("maps 429 to RateLimitedError (same error contract as the ledger lookup)", async () => {
+    const { client } = make(async () => jsonResponse({}, { status: 429, headers: { "retry-after": "5" } }));
+    await expect(client.spotMeta()).rejects.toBeInstanceOf(RateLimitedError);
+  });
+
+  it("maps a non-429 HTTP failure to TransientRpcError", async () => {
+    const { client } = make(async () => jsonResponse({}, { status: 503 }));
+    await expect(client.spotMeta()).rejects.toBeInstanceOf(TransientRpcError);
+  });
+
   it("rejects a malformed evmContract address before it enters the token map", async () => {
     const { client } = make(async () =>
       jsonResponse({ tokens: [{ name: "PURR", index: 1, weiDecimals: 5, evmContract: { address: "0xnothex", evm_extra_wei_decimals: 13 } }] }),

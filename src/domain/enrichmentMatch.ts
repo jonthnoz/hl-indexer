@@ -44,12 +44,17 @@ export type MatchOutcome =
   | {
       readonly kind: "partial_hl";
       /**
-       * Fewer eligible candidates than pending peers. The Core record always
-       * exists by the time the EVM block lands, so this is never chain lag —
-       * it's a transient HL-info read (truncated/blipped response) or a logic
-       * gap (window boundary, spurious classification). Defer and retry.
+       * The eligible set doesn't map 1:1 onto the pending peers, so ordinal
+       * pairing can't be trusted — defer and retry.
+       *   - `candidate_shortfall` (peers > eligible): an HL record is missing.
+       *     The Core record always exists by the time the EVM block lands, so
+       *     this is a transient /info read (truncated/blipped response), not lag.
+       *   - `peer_shortfall` (eligible > peers): an EVM peer isn't indexed yet —
+       *     either a later same-key bridge still ahead of the scan cursor (clears
+       *     once it persists) or a pre-START_BLOCK bridge that never will (ages
+       *     out to enrich_failed). Guessing an alignment would risk the wrong hash.
        */
-      readonly reason: "candidate_shortfall";
+      readonly reason: "candidate_shortfall" | "peer_shortfall";
     }
   | {
       readonly kind: "unexpected_peer_state";
@@ -108,9 +113,16 @@ export function findMatch(input: {
     // makes the assignment deterministic.
     .sort((a, b) => a.time - b.time || a.hash.localeCompare(b.hash));
 
-  // More pending peers than eligible candidates — defer and retry.
-  if (peers.length > eligible.length) {
-    return { kind: "partial_hl", reason: "candidate_shortfall" };
+  // The eligible candidates must map 1:1 onto the pending peers. A size mismatch
+  // in either direction breaks ordinal pairing — most dangerously when there are
+  // more candidates than peers (an un-indexed same-key bridge: a later one still
+  // ahead of the cursor, or a pre-START_BLOCK one), where blindly pairing would
+  // attach a neighbour's hash. Defer rather than guess.
+  if (peers.length !== eligible.length) {
+    return {
+      kind: "partial_hl",
+      reason: peers.length > eligible.length ? "candidate_shortfall" : "peer_shortfall",
+    };
   }
 
   // Self-bridge invariant: delta.user must == receiverWallet (we query by

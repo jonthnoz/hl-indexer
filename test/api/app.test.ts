@@ -85,6 +85,24 @@ describe("REST API", () => {
     });
   });
 
+  it("matches sender-side and paginates across a block boundary", async () => {
+    const OTHER = "0x1111111111111111111111111111111111111111";
+    await seedTransfer({ evmTxHash: "0xsender", senderWallet: USER, evmBlockNumber: 101, evmTransactionIndex: 0 });
+    await seedTransfer({ evmTxHash: "0xrecv", receiverWallet: USER, evmBlockNumber: 100, evmTransactionIndex: 5 });
+    await seedTransfer({ evmTxHash: "0xother", senderWallet: OTHER, evmBlockNumber: 101, evmTransactionIndex: 1 });
+    type Row = { evmTxHash: string; evmBlockNumber: number; evmTransactionIndex: number };
+    await withApp([], async (base) => {
+      // Sender + receiver rows for USER, newest first across blocks; the foreign row is excluded.
+      const all = await json<{ transfers: Row[] }>(await fetch(`${base}/transfers?address=${USER}`));
+      expect(all.transfers.map((t) => t.evmTxHash)).toEqual(["0xsender", "0xrecv"]);
+
+      // before=101:0 → strictly-older tuples only: the cross-block `block < 101`
+      // arm yields just the receiver row, proving the $or composes under $and.
+      const page = await json<{ transfers: Row[] }>(await fetch(`${base}/transfers?address=${USER}&before=101:0`));
+      expect(page.transfers.map((t) => t.evmTxHash)).toEqual(["0xrecv"]);
+    });
+  });
+
   it("400s an invalid address", async () => {
     await withApp([], async (base) => {
       const res = await fetch(`${base}/transfers?address=nope`);

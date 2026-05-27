@@ -145,7 +145,14 @@ export class HlInfoClient {
    * result. No counter; caller warn-logs on failure.
    */
   async spotMeta(): Promise<TokenMeta[]> {
-    const raw = await this.post({ type: "spotMeta" });
+    let raw: unknown;
+    try {
+      raw = await this.post({ type: "spotMeta" });
+    } catch (err) {
+      // Same endpoint as the ledger lookup — surface the same domain error
+      // contract (429 → RateLimitedError).
+      throw classifyHlError(err).thrown;
+    }
     const parsed = spotMetaSchema.safeParse(raw);
     if (!parsed.success) {
       throw new TransientRpcError(`spotMeta response malformed: ${parsed.error.message}`);

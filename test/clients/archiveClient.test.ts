@@ -61,6 +61,20 @@ describe("ArchiveClient", () => {
     expect(counter.calls).toEqual([{ outcome: "error" }]);
   });
 
+  it("maps a null block (lagging pool node) to TransientRpcError and counts error", async () => {
+    const { client, counter } = make(async () => null);
+    await expect(client.getBlockByNumber(16, true)).rejects.toBeInstanceOf(TransientRpcError);
+    expect(counter.calls).toEqual([{ outcome: "error" }]);
+  });
+
+  it("getBlocksByNumber surfaces a null block as a rejected settle result", async () => {
+    const request: RpcRequest = async ({ params }) =>
+      (params as string[])[0] === "0x2" ? null : { number: (params as string[])[0], timestamp: "0x1", transactions: [] };
+    const { client } = make(request);
+    const results = await client.getBlocksByNumber([1, 2, 3]);
+    expect(results.map((r) => r.status)).toEqual(["fulfilled", "rejected", "fulfilled"]);
+  });
+
   it("getBlocksByNumber returns per-block settle results and counts each subrequest", async () => {
     const request: RpcRequest = async ({ params }) => {
       const hex = (params as string[])[0];
